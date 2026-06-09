@@ -1,0 +1,652 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <title>YT Studio Multi-Channel Monitor</title>
+    <!-- Use Google Fonts (Inter and Outfit) -->
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Outfit:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <style>
+      /* Modern Sleek Dark Theme */
+      :root {
+        --bg-color: #0f0f0f;
+        --card-bg: #161616;
+        --card-hover: #1e1e1e;
+        --text-main: #f1f1f1;
+        --text-muted: #888888;
+        --primary-red: #ff3b30;
+        --primary-cyan: #00bcd4;
+        --accent-green: #2ecc71;
+        --border-color: #222222;
+      }
+
+      body {
+        min-width: 320px;
+        width: 100%;
+        height: 100vh;
+        box-sizing: border-box;
+        padding: 15px 15px 10px 15px;
+        font-family: "Inter", sans-serif;
+        background-color: var(--bg-color);
+        color: var(--text-main);
+        margin: 0;
+        user-select: none;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      /* Header */
+      header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 12px;
+        border-bottom: 1px solid var(--border-color);
+        padding-bottom: 12px;
+        flex-shrink: 0;
+      }
+
+      .logo-section {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+
+      .logo-icon {
+        width: 32px;
+        height: 32px;
+        background: linear-gradient(135deg, var(--primary-cyan), #0097a7);
+        border-radius: 8px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-weight: bold;
+        font-family: "Outfit", sans-serif;
+        font-size: 16px;
+        color: #fff;
+        box-shadow: 0 4px 10px rgba(0, 188, 212, 0.4);
+      }
+
+      h1 {
+        font-family: "Outfit", sans-serif;
+        font-size: 17px;
+        font-weight: 600;
+        margin: 0;
+        background: linear-gradient(to right, #ffffff, #d5d5d5);
+        -webkit-background-clip: text;
+        -webkit-text-fill-color: transparent;
+      }
+
+      .subtitle {
+        font-size: 10px;
+        color: var(--text-muted);
+        letter-spacing: 1px;
+        text-transform: uppercase;
+      }
+
+      /* Tabs Styling */
+      .tabs-header {
+        display: flex;
+        gap: 8px;
+        margin-bottom: 12px;
+        background: rgba(255, 255, 255, 0.02);
+        padding: 4px;
+        border-radius: 8px;
+        border: 1px solid var(--border-color);
+        flex-shrink: 0;
+      }
+
+      .tab-btn {
+        flex: 1;
+        background: none;
+        border: none;
+        color: var(--text-muted);
+        padding: 8px 12px;
+        border-radius: 6px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: all 0.2s ease;
+        text-align: center;
+      }
+
+      .tab-btn:hover {
+        color: var(--text-main);
+        background: rgba(255, 255, 255, 0.02);
+      }
+
+      .tab-btn.active {
+        color: #fff;
+        background: linear-gradient(135deg, var(--primary-cyan), #0097a7);
+        box-shadow: 0 2px 8px rgba(0, 188, 212, 0.3);
+      }
+
+      .tab-content {
+        display: none;
+      }
+
+      .tab-content.active {
+        display: flex;
+        flex-direction: column;
+        flex: 1;
+        overflow: hidden; /* Hide horizontal overflow */
+      }
+
+      /* Content Container */
+      .content-container {
+        flex: 1;
+        overflow-y: auto !important; /* Force vertical scrollbar */
+        padding-right: 4px;
+      }
+
+      .content-container::-webkit-scrollbar {
+        width: 4px;
+      }
+
+      .content-container::-webkit-scrollbar-thumb {
+        background-color: var(--border-color);
+        border-radius: 2px;
+      }
+
+      /* Active Channel Card */
+      .channel-card {
+        background-color: var(--card-bg);
+        border: 1px solid var(--border-color);
+        border-radius: 12px;
+        padding: 15px;
+        margin-bottom: 10px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        transition: all 0.2s ease;
+        position: relative;
+        overflow: hidden;
+      }
+
+      .channel-card:hover {
+        border-color: #333;
+        transform: translateY(-1px);
+        background-color: var(--card-hover);
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
+      }
+
+      .channel-name {
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--text-main);
+        margin-bottom: 4px;
+      }
+
+      .channel-id {
+        font-size: 11px;
+        color: var(--text-muted);
+        font-family: monospace;
+      }
+
+      .status-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        background: rgba(46, 204, 113, 0.1);
+        color: var(--accent-green);
+        padding: 4px 10px;
+        border-radius: 20px;
+        font-size: 11px;
+        font-weight: 600;
+      }
+
+      /* Realtime Order Card */
+      .order-card {
+        background-color: var(--card-bg);
+        border: 1px solid var(--border-color);
+        border-radius: 12px;
+        padding: 12px 15px;
+        margin-bottom: 10px;
+        transition: all 0.2s ease;
+      }
+
+      .order-card:hover {
+        border-color: #333;
+        transform: translateY(-1px);
+        background-color: var(--card-hover);
+      }
+
+      .order-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-bottom: 8px;
+        border-bottom: 1px dashed rgba(255, 255, 255, 0.06);
+        padding-bottom: 6px;
+      }
+
+      .order-id-badge {
+        font-size: 11px;
+        font-weight: 700;
+        color: var(--primary-cyan);
+        background: rgba(0, 188, 212, 0.12);
+        padding: 2px 8px;
+        border-radius: 4px;
+        font-family: monospace;
+      }
+
+      .order-video-link {
+        font-size: 12px;
+        color: var(--text-main);
+        text-decoration: none;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        font-family: monospace;
+      }
+
+      .order-video-link:hover {
+        color: var(--primary-cyan);
+        text-decoration: underline;
+      }
+
+      .order-meta {
+        display: flex;
+        justify-content: space-between;
+        font-size: 11px;
+        color: var(--text-muted);
+        margin-top: 4px;
+      }
+
+      .order-views {
+        font-size: 13px;
+        font-weight: 700;
+        color: var(--accent-green);
+      }
+
+      /* Empty State */
+      .empty-state {
+        text-align: center;
+        padding: 50px 20px;
+        color: var(--text-muted);
+      }
+
+      .empty-icon {
+        font-size: 40px;
+        margin-bottom: 12px;
+        opacity: 0.6;
+        animation: pulse 2s infinite;
+      }
+
+      @keyframes pulse {
+        0% {
+          transform: scale(1);
+          opacity: 0.5;
+        }
+        50% {
+          transform: scale(1.08);
+          opacity: 0.9;
+        }
+        100% {
+          transform: scale(1);
+          opacity: 0.5;
+        }
+      }
+
+      .empty-text {
+        font-size: 13px;
+        font-weight: 500;
+        line-height: 1.5;
+      }
+
+      .empty-sub {
+        font-size: 11px;
+        color: #555;
+        margin-top: 6px;
+      }
+
+      /* Controls Footer */
+      .footer {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-top: 15px;
+        border-top: 1px solid var(--border-color);
+        padding-top: 15px;
+        flex-shrink: 0;
+      }
+
+      .btn {
+        background-color: var(--card-bg);
+        color: var(--text-main);
+        border: 1px solid var(--border-color);
+        padding: 8px 16px;
+        border-radius: 20px;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        transition: all 0.2s;
+      }
+
+      .btn:hover {
+        background-color: var(--card-hover);
+        border-color: #444;
+      }
+
+      .btn-danger {
+        background-color: rgba(255, 59, 48, 0.1);
+        border-color: rgba(255, 59, 48, 0.2);
+        color: var(--primary-red);
+      }
+
+      .btn-danger:hover {
+        background-color: var(--primary-red);
+        color: white;
+        border-color: var(--primary-red);
+        box-shadow: 0 4px 12px rgba(255, 59, 48, 0.2);
+      }
+
+      .pulse-dot {
+        width: 8px;
+        height: 8px;
+        background-color: var(--accent-green);
+        border-radius: 50%;
+        display: inline-block;
+        box-shadow: 0 0 8px var(--accent-green);
+        animation: pulse-dot 1.5s infinite;
+      }
+
+      @keyframes pulse-dot {
+        0% {
+          transform: scale(0.9);
+          opacity: 0.6;
+          box-shadow: 0 0 0 0 rgba(46, 204, 113, 0.7);
+        }
+        70% {
+          transform: scale(1.1);
+          opacity: 1;
+          box-shadow: 0 0 0 6px rgba(46, 204, 113, 0);
+        }
+        100% {
+          transform: scale(0.9);
+          opacity: 0.6;
+          box-shadow: 0 0 0 0 rgba(46, 204, 113, 0);
+        }
+      }
+
+      #cycleTabsBtn {
+        cursor: pointer;
+        transition: all 0.2s ease;
+      }
+
+      #cycleTabsBtn:hover {
+        background: rgba(0, 188, 212, 0.2) !important;
+        border-color: rgba(0, 188, 212, 0.4) !important;
+        box-shadow: 0 2px 8px rgba(0, 188, 212, 0.15);
+      }
+
+      #cycleTabsBtn:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+        background: rgba(255, 255, 255, 0.04) !important;
+        color: var(--text-muted) !important;
+        border-color: var(--border-color) !important;
+        box-shadow: none !important;
+      }
+
+      /* Switch Slider */
+      .switch input:checked + .slider {
+        background-color: var(--primary-cyan) !important;
+        box-shadow: 0 0 8px var(--primary-cyan);
+      }
+      .slider:before {
+        position: absolute;
+        content: "";
+        height: 14px;
+        width: 14px;
+        left: 3px;
+        bottom: 3px;
+        background-color: white;
+        transition: 0.3s;
+        border-radius: 50%;
+      }
+      .switch input:checked + .slider:before {
+        transform: translateX(14px);
+      }
+
+      .settings-field {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        margin-bottom: 10px;
+      }
+
+      .settings-field label {
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--text-muted);
+      }
+
+      .settings-field input {
+        background: rgba(255, 255, 255, 0.04);
+        border: 1px solid var(--border-color);
+        border-radius: 8px;
+        padding: 8px 10px;
+        color: var(--text-main);
+        font-size: 12px;
+        font-family: monospace;
+      }
+
+      .settings-field input:focus {
+        outline: none;
+        border-color: rgba(0, 188, 212, 0.5);
+      }
+
+      .settings-hint {
+        font-size: 10px;
+        color: #666;
+        line-height: 1.4;
+        margin-bottom: 12px;
+      }
+
+      .settings-actions {
+        display: flex;
+        gap: 8px;
+        margin-top: 4px;
+      }
+
+      .settings-actions .btn {
+        flex: 1;
+      }
+
+      #settingsStatus {
+        font-size: 11px;
+        margin-top: 8px;
+        min-height: 16px;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="logo-section">
+        <div class="logo-icon">⚡</div>
+        <div>
+          <h1>YT Studio SMM Tracker</h1>
+          <div class="subtitle">Multi-Channel Realtime Engine</div>
+        </div>
+      </div>
+      <div
+        style="
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          font-size: 11px;
+          color: var(--text-muted);
+        "
+      >
+        <span class="pulse-dot"></span> Active
+      </div>
+    </header>
+
+    <!-- Tabs Header -->
+    <div class="tabs-header">
+      <button id="tab-channels-btn" class="tab-btn active">
+        Danh Sách Kênh
+      </button>
+      <button id="tab-telegram-btn" class="tab-btn">Cài đặt</button>
+    </div>
+
+    <!-- Tab 1: Channels List -->
+    <div id="tab-channels" class="tab-content active content-container">
+      <div id="contentList">
+        <div class="empty-state">
+          <div class="empty-icon">📡</div>
+          <div class="empty-text">Chưa kết nối kênh nào</div>
+          <div class="empty-sub">
+            Hãy mở trang YouTube Studio của các kênh bạn muốn theo dõi để tự
+            động kết nối.
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Tab: Settings -->
+    <div id="tab-telegram" class="tab-content content-container">
+      <div style="padding: 4px 0">
+        <p class="settings-hint" style="margin-bottom: 12px">
+          Nhập <b>API Endpoint</b> (host, không kèm route) và <b>API Key</b> do
+          nhà cung cấp cấp. Host phải khớp <code>manifest.json</code> khi publish.
+        </p>
+
+        <div class="settings-field">
+          <label for="apiEndpoint">API Endpoint</label>
+          <input
+            type="url"
+            id="apiEndpoint"
+            placeholder="https://seeding-api.gmasocial.net"
+            autocomplete="off"
+          />
+        </div>
+
+        <div class="settings-field">
+          <label for="apiKey">API Key</label>
+          <input
+            type="password"
+            id="apiKey"
+            placeholder="Nhập X-Api-Key"
+            autocomplete="off"
+          />
+        </div>
+
+        <div class="settings-actions">
+          <button type="button" id="saveSettingsBtn" class="btn">Lưu</button>
+        </div>
+
+        <div id="settingsStatus"></div>
+      </div>
+    </div>
+
+    <!-- Quick Utilities Row -->
+    <div
+      style="
+        padding: 10px 0 0 0;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        flex-shrink: 0;
+      "
+    >
+      <div
+        style="
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          background: rgba(255, 255, 255, 0.02);
+          border: 1px solid var(--border-color);
+          padding: 8px 12px;
+          border-radius: 8px;
+        "
+      >
+        <span
+          style="
+            font-size: 11px;
+            font-weight: 500;
+            color: var(--text-main);
+            display: flex;
+            align-items: center;
+            gap: 6px;
+          "
+        >
+          🔄 Tự động đảo tab tuần hoàn (5 phút)
+        </span>
+        <label
+          class="switch"
+          style="
+            position: relative;
+            display: inline-block;
+            width: 34px;
+            height: 20px;
+          "
+        >
+          <input
+            type="checkbox"
+            id="autoCycleToggle"
+            style="opacity: 0; width: 0; height: 0"
+          />
+          <span
+            class="slider"
+            style="
+              position: absolute;
+              cursor: pointer;
+              top: 0;
+              left: 0;
+              right: 0;
+              bottom: 0;
+              background-color: #333;
+              transition: 0.3s;
+              border-radius: 20px;
+            "
+          ></span>
+        </label>
+      </div>
+      <button
+        id="cycleTabsBtn"
+        class="btn"
+        style="
+          flex: 1;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          gap: 6px;
+          background: rgba(0, 188, 212, 0.08);
+          border-color: rgba(0, 188, 212, 0.2);
+          color: var(--primary-cyan);
+          font-weight: 600;
+          padding: 10px;
+          border-radius: 8px;
+        "
+      >
+        ⚡ Kích Hoạt & Tải Lại Thủ Công
+      </button>
+    </div>
+
+    <div class="footer">
+      <div style="display: flex; flex-direction: column; gap: 2px">
+        <span
+          id="storage-info"
+          style="font-size: 11px; color: var(--text-main); font-weight: 500"
+          >0 kênh đang theo dõi</span
+        >
+        <span id="sync-info" style="font-size: 10px; color: var(--text-muted)"
+          >Chờ đồng bộ API...</span
+        >
+      </div>
+      <button id="clearBtn" class="btn btn-danger">Xóa Dữ Liệu</button>
+    </div>
+
+    <script src="auth-logout-utils.js"></script>
+    <script src="popup.js"></script>
+  </body>
+</html>

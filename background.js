@@ -1,0 +1,1210 @@
+// background.js - Service worker to run SMM order syncing in background
+importScripts(
+  "channel-name-utils.js",
+  "telegram-alert-format.js",
+  "auth-logout-utils.js",
+  "studio-tab-registry.js",
+  "telegram.js",
+  "api-call-state.js",
+);
+
+const AUTH_LOGOUT_DEDUP_MS = 5 * 60 * 1000;
+const recentAuthLogoutAt = new Map();
+
+const STUDIO_CHANNEL_URL = "*://studio.youtube.com/channel/*";
+
+async function getOpenStudioChannelIds() {
+  const tabs = await chrome.tabs.query({ url: STUDIO_CHANNEL_URL });
+  const ids = new Set();
+  for (const tab of tabs) {
+    const url = tab.url || "";
+    if (!AuthLogoutUtils.isStudioRealtimeAnalyticsUrl(url)) continue;
+    const channelId = AuthLogoutUtils.extractChannelIdFromStudioUrl(url);
+    if (channelId) ids.add(channelId);
+  }
+  return [...ids];
+}
+
+function buildTabClosedAlertContext(channels, closedChannelId, realtimeTasks) {
+  return {
+    affectedOrders: TelegramAlertFormat.buildAffectedOrdersFromTasks(
+      realtimeTasks,
+      channels,
+      [closedChannelId],
+    ),
+  };
+}
+
+async function markChannelTabClosed(channelId, at) {
+  const id = AuthLogoutUtils.normalizeChannelId(channelId);
+  if (!id) return;
+  const result = await chrome.storage.local.get({ channels: {} });
+  const channels = result.channels || {};
+  if (!channels[id]) {
+    channels[id] = {
+      channelId: id,
+      channelName: "",
+      history: [],
+      lastActive: null,
+    };
+  }
+  channels[id].studioTabClosedAt = at || new Date().toISOString();
+  await chrome.storage.local.set({ channels });
+}
+
+const tabCloseNotifyInFlight = new Set();
+
+async function handleStudioTabClosed(studioInfo, options = {}) {
+  const channelId = AuthLogoutUtils.normalizeChannelId(studioInfo?.channelId);
+  if (!channelId) return;
+
+  if (tabCloseNotifyInFlight.has(channelId)) {
+    return;
+  }
+  tabCloseNotifyInFlight.add(channelId);
+
+  try {
+    if (options.delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, options.delayMs));
+    }
+
+    const openIds = await getOpenStudioChannelIds();
+    if (openIds.includes(channelId)) {
+      await StudioTabRegistry.writeExtensionDebugLog({
+        kind: "tab_closed_skipped",
+        channelId,
+        reason: "still_open",
+        openIds,
+      });
+      return;
+    }
+
+    if (await StudioTabRegistry.wasTabClosedNotifyRecent(channelId)) {
+      await StudioTabRegistry.writeExtensionDebugLog({
+        kind: "tab_closed_skipped",
+        channelId,
+        reason: "dedup",
+      });
+      return;
+    }
+
+    const stored = await chrome.storage.local.get({
+      channels: {},
+      realtimeTasks: [],
+    });
+    const channels = stored.channels || {};
+
+    if (!channels[channelId]) {
+      channels[channelId] = {
+        channelId,
+        channelName: studioInfo.channelName || "",
+        history: [],
+        lastActive: null,
+      };
+    }
+
+    const channelName =
+      studioInfo.channelName || channels[channelId].channelName || "";
+    const remainingIds = openIds.filter((id) => id !== channelId);
+    const remainingChannels = TelegramAlertFormat.buildActiveChannelSummaries(
+      channels,
+      remainingIds,
+    );
+    const orderCtx = buildTabClosedAlertContext(
+      channels,
+      channelId,
+      stored.realtimeTasks || [],
+    );
+
+    await chrome.storage.local.set({ channels });
+    await markChannelTabClosed(channelId);
+
+    const hasRealtimeOrders = (orderCtx.affectedOrders || []).length > 0;
+    if (!options.forceNotify && !options.isTest && !hasRealtimeOrders) {
+      await StudioTabRegistry.writeExtensionDebugLog({
+        kind: "tab_closed_skipped",
+        channelId,
+        reason: "no_realtime_orders",
+      });
+      console.warn(
+        `[YT Background] Studio tab closed for ${channelName || channelId}; bỏ qua Telegram (không có đơn realtime)`,
+      );
+      return;
+    }
+
+    const telegram = await notifyTabClosed({
+      channelId,
+      channelName,
+      remainingChannels,
+      ...orderCtx,
+    });
+
+    await StudioTabRegistry.writeExtensionDebugLog({
+      kind: "tab_closed",
+      channelId,
+      source: options.source || "tabs",
+      telegram,
+      remainingIds,
+    });
+
+    console.warn(
+      `[YT Background] Studio tab closed for ${channelName || channelId}; telegram:`,
+      telegram,
+    );
+  } finally {
+    tabCloseNotifyInFlight.delete(channelId);
+  }
+}
+
+const API_LABEL_A = "API A — GET realtime-view-orders";
+const API_LABEL_B = "API B — POST realtime-view-data/batch";
+const API_BASE_FINGERPRINT_KEY = "apiBaseFingerprint";
+
+const CHANNEL_RECENT_ACTIVE_MS = 600000;
+
+const SYNC_REASON = {
+  NO_API_CONFIG: "no_api_config",
+  NO_TASKS: "no_tasks",
+  NO_ACTIVE_CHANNELS: "no_active_channels",
+  NO_PAYLOAD: "no_payload",
+  DEDUP: "dedup",
+  SUCCESS: "success",
+  ERROR: "error",
+};
+
+async function writeSyncStatus(reason, detail = "") {
+  await chrome.storage.local.set({
+    syncStatus: {
+      reason,
+      detail: String(detail || "").slice(0, 200),
+      updatedAt: new Date().toISOString(),
+    },
+  });
+}
+
+/** Host mặc định — khớp host_permissions trong manifest.json */
+const DEFAULT_API_ENDPOINT = "";
+const API_PUBLIC_PATH = "/ytb-like/api/v1/public";
+
+function normalizeApiEndpoint(raw) {
+  const text = String(raw || "").trim() || DEFAULT_API_ENDPOINT;
+  return text.replace(/\/+$/, "");
+}
+
+function buildApiBase(endpoint) {
+  return `${normalizeApiEndpoint(endpoint)}${API_PUBLIC_PATH}`;
+}
+
+async function getApiConfig() {
+  const stored = await chrome.storage.local.get({
+    apiEndpoint: "",
+    apiKey: "",
+  });
+  const apiEndpoint = normalizeApiEndpoint(stored.apiEndpoint);
+  const apiBase = buildApiBase(apiEndpoint);
+  const apiKey = String(stored.apiKey || "").trim();
+  let apiHost = "";
+  try {
+    apiHost = new URL(apiEndpoint).host;
+  } catch {
+    apiHost = "";
+  }
+  return { apiEndpoint, apiBase, apiKey, apiHost };
+}
+
+/** Đổi API base → reset state để test lại được cảnh báo ok→error. */
+async function ensureApiBaseFingerprintSync() {
+  const { apiEndpoint } = await getApiConfig();
+  const fp = apiEndpoint || "";
+  const stored = await chrome.storage.local.get({
+    [API_BASE_FINGERPRINT_KEY]: "",
+  });
+  if (stored[API_BASE_FINGERPRINT_KEY] === fp) return;
+  await ApiCallState.resetAllToOk();
+  await chrome.storage.local.set({ [API_BASE_FINGERPRINT_KEY]: fp });
+  console.warn("[YT Background] API base đổi — đã reset apiCallState:", fp);
+}
+
+async function getActiveChannelIds(channels) {
+  const openSet = new Set(await getOpenStudioChannelIds());
+  return Object.keys(channels).filter((id) => {
+    if (!openSet.has(id)) return false;
+    const channel = channels[id];
+    const lastActiveTime = channel.lastActive
+      ? new Date(channel.lastActive)
+      : null;
+    return lastActiveTime
+      ? Date.now() - lastActiveTime < CHANNEL_RECENT_ACTIVE_MS
+      : false;
+  });
+}
+
+/** Kênh còn lastActive gần đây nhưng không còn tab Studio → đóng tab + Telegram. */
+async function reconcileChannelsWithoutOpenTabs() {
+  const openSet = new Set(await getOpenStudioChannelIds());
+  const stored = await chrome.storage.local.get({ channels: {} });
+  const channels = stored.channels || {};
+
+  for (const [channelId, channel] of Object.entries(channels)) {
+    if (openSet.has(channelId)) continue;
+
+    const lastActiveTime = channel.lastActive
+      ? new Date(channel.lastActive)
+      : null;
+    if (
+      !lastActiveTime ||
+      Date.now() - lastActiveTime > CHANNEL_RECENT_ACTIVE_MS
+    ) {
+      continue;
+    }
+
+    const tabClosedAt = channel.studioTabClosedAt
+      ? new Date(channel.studioTabClosedAt)
+      : null;
+    if (tabClosedAt && tabClosedAt >= lastActiveTime) continue;
+
+    await handleStudioTabClosed(
+      { channelId, url: "" },
+      { source: "reconcile" },
+    );
+  }
+}
+
+function buildApiAFailureContext(channels, channelIds, realtimeTasks) {
+  return {
+    activeChannels: TelegramAlertFormat.buildActiveChannelSummaries(
+      channels,
+      channelIds,
+    ),
+    affectedOrders: TelegramAlertFormat.buildAffectedOrdersFromTasks(
+      realtimeTasks,
+      channels,
+      channelIds,
+    ),
+  };
+}
+
+function buildApiBFailureContext(channels, payloadChannels) {
+  const channelIds = [
+    ...new Set((payloadChannels || []).map((ch) => ch.channel_id)),
+  ];
+  return {
+    activeChannels: TelegramAlertFormat.buildActiveChannelSummaries(
+      channels,
+      channelIds,
+    ),
+    affectedOrders: TelegramAlertFormat.buildAffectedOrdersFromPayload(
+      payloadChannels,
+      channels,
+    ),
+  };
+}
+
+async function getTelegramTestContext(apiKind) {
+  const stored = await chrome.storage.local.get({
+    channels: {},
+    realtimeTasks: [],
+  });
+  const channels = stored.channels || {};
+  let channelIds = await getActiveChannelIds(channels);
+
+  if (channelIds.length === 0) {
+    const sample = TelegramAlertFormat.getSampleAlertContext();
+    return {
+      activeChannels: sample.activeChannels,
+      affectedOrders:
+        apiKind === "A" ? sample.ordersFromTasks : sample.ordersFromPayload,
+      usedSample: true,
+    };
+  }
+
+  if (apiKind === "A") {
+    return {
+      ...buildApiAFailureContext(channels, channelIds, stored.realtimeTasks),
+      usedSample: false,
+    };
+  }
+
+  const payloadChannels = [];
+  (stored.realtimeTasks || []).forEach((task) => {
+    if (!channelIds.includes(task.channel_id)) return;
+    const channel = channels[task.channel_id];
+    const latestHistory = channel?.history?.[0];
+    const videosSummary = latestHistory?.videosSummary || [];
+    const videoById = new Map(
+      videosSummary.map((item) => [item.videoId, item]),
+    );
+    const videos = [];
+    (task.videos || []).forEach((v) => {
+      if (!videoById.has(v.video_id)) return;
+      videos.push({
+        order_id: v.order_id,
+        video_id: v.video_id,
+      });
+    });
+    if (videos.length > 0) {
+      payloadChannels.push({ channel_id: task.channel_id, videos });
+    }
+  });
+
+  if (payloadChannels.length === 0) {
+    const sample = TelegramAlertFormat.getSampleAlertContext();
+    return {
+      activeChannels: TelegramAlertFormat.buildActiveChannelSummaries(
+        channels,
+        channelIds,
+      ),
+      affectedOrders: sample.ordersFromPayload,
+      usedSample: true,
+    };
+  }
+
+  return {
+    ...buildApiBFailureContext(channels, payloadChannels),
+    usedSample: false,
+  };
+}
+
+function buildAuthLogoutAlertContext(channels, channelId, realtimeTasks) {
+  const channelIds = channelId ? [channelId] : [];
+  return {
+    activeChannels: TelegramAlertFormat.buildActiveChannelSummaries(
+      channels,
+      channelIds,
+    ),
+    affectedOrders: TelegramAlertFormat.buildAffectedOrdersFromTasks(
+      realtimeTasks,
+      channels,
+      channelIds,
+    ),
+  };
+}
+
+async function markChannelAuthLogout(channelId, reason, at) {
+  const result = await chrome.storage.local.get({ channels: {} });
+  const channels = result.channels || {};
+  if (!channels[channelId]) return;
+
+  channels[channelId].authLogoutAt = at || new Date().toISOString();
+  channels[channelId].authLogoutReason = reason || "unknown";
+  await chrome.storage.local.set({ channels });
+}
+
+async function handleAuthLogoutEvent(payload) {
+  const channelId = payload.channelId;
+  if (!channelId || channelId === "unknown") return;
+
+  const lastAt = recentAuthLogoutAt.get(channelId) || 0;
+  if (Date.now() - lastAt < AUTH_LOGOUT_DEDUP_MS) return;
+  recentAuthLogoutAt.set(channelId, Date.now());
+
+  const stored = await chrome.storage.local.get({
+    channels: {},
+    realtimeTasks: [],
+  });
+  const channels = stored.channels || {};
+  const channelName =
+    payload.channelName || channels[channelId]?.channelName || channelId;
+
+  await markChannelAuthLogout(channelId, payload.reason, payload.at);
+
+  const ctx = buildAuthLogoutAlertContext(
+    channels,
+    channelId,
+    stored.realtimeTasks || [],
+  );
+
+  await notifyAuthLogout({
+    channelId,
+    channelName,
+    reason: payload.reason,
+    signInUrl: payload.signInUrl,
+    ...ctx,
+  });
+
+  console.warn(
+    `[YT Background] Auth logout detected for ${channelName} (${channelId}): ${payload.reason}`,
+  );
+}
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  const url = changeInfo.url || tab?.url;
+
+  if (url && AuthLogoutUtils.isStudioRealtimeAnalyticsUrl(url)) {
+    StudioTabRegistry.registerStudioTab(tabId, url);
+    return;
+  }
+
+  if (
+    changeInfo.status === "complete" &&
+    tab?.url &&
+    AuthLogoutUtils.isStudioRealtimeAnalyticsUrl(tab.url)
+  ) {
+    StudioTabRegistry.registerStudioTab(tabId, tab.url);
+    return;
+  }
+
+  if (
+    url &&
+    url.includes("studio.youtube.com/channel/") &&
+    !AuthLogoutUtils.isStudioRealtimeAnalyticsUrl(url) &&
+    StudioTabRegistry.studioTabById.has(tabId)
+  ) {
+    StudioTabRegistry.forgetStudioTab(tabId).catch(() => {});
+    return;
+  }
+
+  if (
+    url &&
+    !url.includes("studio.youtube.com/channel/") &&
+    StudioTabRegistry.studioTabById.has(tabId)
+  ) {
+    StudioTabRegistry.forgetStudioTab(tabId).catch(() => {});
+  }
+
+  if (!url || !AuthLogoutUtils.isGoogleSignInUrl(url)) return;
+
+  const channelId = AuthLogoutUtils.extractChannelIdFromSignInContinue(url);
+  if (!channelId) return;
+
+  const prevUrl = StudioTabRegistry.tabStudioUrls.get(tabId) || "";
+  const fromStudio = prevUrl.includes("studio.youtube.com/channel/");
+  if (!fromStudio && !url.includes("studio.youtube.com")) {
+    return;
+  }
+
+  handleAuthLogoutEvent({
+    channelId,
+    channelName: channelId,
+    reason: AuthLogoutUtils.AUTH_LOGOUT_REASON.TAB_REDIRECT,
+    signInUrl: url,
+    at: new Date().toISOString(),
+  }).catch((err) => {
+    console.error("[YT Background] tab auth logout handler failed:", err);
+  });
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  StudioTabRegistry.getStudioTabInfo(tabId)
+    .then(async (studioInfo) => {
+      await StudioTabRegistry.forgetStudioTab(tabId);
+      if (!studioInfo?.channelId) {
+        await StudioTabRegistry.writeExtensionDebugLog({
+          kind: "tab_removed_untracked",
+          tabId,
+        });
+        return;
+      }
+      await handleStudioTabClosed(studioInfo, { source: "onRemoved" });
+    })
+    .catch((err) => {
+      console.error("[YT Background] onRemoved handler failed:", err);
+    });
+});
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+  if (message.type === "RECONCILE_STUDIO_TABS") {
+    reconcileChannelsWithoutOpenTabs()
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === "STUDIO_TAB_CLOSED") {
+    const channelId = message.channelId;
+    if (!channelId) {
+      sendResponse({ ok: false, error: "missing channelId" });
+      return true;
+    }
+    handleStudioTabClosed(
+      {
+        channelId,
+        url: message.url || "",
+        channelName: message.channelName || "",
+      },
+      { source: message.source || "content", delayMs: 150 },
+    )
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === "YOUTUBE_AUTH_LOGOUT") {
+    handleAuthLogoutEvent(message)
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === "FETCH_REALTIME_TASKS_NOW") {
+    fetchRealtimeTasks()
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === "PROBE_API_TELEGRAM") {
+    probeSeedingApiHealth({ forceTelegram: !!message.force })
+      .then((result) => sendResponse({ ok: true, ...result }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === "TELEGRAM_SEND_TEST") {
+    sendTelegramTestMessage()
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === "TELEGRAM_TEST_SERVER_ERROR") {
+    const status = Number(message.status) || 500;
+    const apiKind = message.api === "A" ? "A" : "B";
+    const apiLabel = apiKind === "A" ? API_LABEL_A : API_LABEL_B;
+
+    getTelegramTestContext(apiKind)
+      .then(async (ctx) => {
+        const { apiHost } = await getApiConfig();
+        await sendTelegramServerErrorTest({
+          apiLabel,
+          status,
+          message:
+            message.message ||
+            `HTTP ${status} — mô phỏng lỗi kết nối server (test)`,
+          host: apiHost,
+          activeChannels: ctx.activeChannels,
+          affectedOrders: ctx.affectedOrders,
+        });
+        sendResponse({
+          ok: true,
+          status,
+          api: apiKind,
+          usedSample: ctx.usedSample,
+        });
+      })
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+});
+
+function reloadOpenStudioTabs(reason) {
+  chrome.tabs.query({ url: STUDIO_CHANNEL_URL }, (tabs) => {
+    const list = tabs || [];
+    if (list.length === 0) return;
+    console.warn(
+      `[YT Background] Reload ${list.length} tab Studio sau ${reason} extension`,
+    );
+    for (const tab of list) {
+      chrome.tabs.reload(tab.id).catch(() => {});
+    }
+  });
+}
+
+chrome.runtime.onInstalled.addListener((details) => {
+  if (details.reason === "update") {
+    ApiCallState.resetAllToOk().catch((err) =>
+      console.error("[YT Background] resetAllToOk on update:", err),
+    );
+    StudioTabRegistry.clearTabClosedNotifyDedup().catch(() => {});
+    reloadOpenStudioTabs("cập nhật");
+  }
+  setupAlarms();
+  StudioTabRegistry.syncStudioTabRegistryFromBrowser()
+    .then(() => reconcileChannelsWithoutOpenTabs())
+    .catch((err) =>
+      console.error("[YT Background] syncStudioTabRegistry onInstalled:", err),
+    );
+  probeSeedingApiHealth().catch((err) =>
+    console.error("[YT Background] probeSeedingApiHealth onInstalled:", err),
+  );
+  fetchRealtimeTasks().catch((err) =>
+    console.error("[YT Background] fetchRealtimeTasks onInstalled:", err),
+  );
+
+  if (
+    chrome.sidePanel &&
+    typeof chrome.sidePanel.setPanelBehavior === "function"
+  ) {
+    chrome.sidePanel
+      .setPanelBehavior({ openPanelOnActionClick: true })
+      .catch((error) =>
+        console.error(
+          "[YT Background] Failed to set sidePanel behavior:",
+          error,
+        ),
+      );
+  }
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  setupAlarms();
+  StudioTabRegistry.syncStudioTabRegistryFromBrowser()
+    .then(() => reconcileChannelsWithoutOpenTabs())
+    .catch((err) =>
+      console.error("[YT Background] syncStudioTabRegistry onStartup:", err),
+    );
+  probeSeedingApiHealth().catch((err) =>
+    console.error("[YT Background] probeSeedingApiHealth onStartup:", err),
+  );
+  fetchRealtimeTasks().catch((err) =>
+    console.error("[YT Background] fetchRealtimeTasks onStartup:", err),
+  );
+
+  if (
+    chrome.sidePanel &&
+    typeof chrome.sidePanel.setPanelBehavior === "function"
+  ) {
+    chrome.sidePanel
+      .setPanelBehavior({ openPanelOnActionClick: true })
+      .catch((error) =>
+        console.error(
+          "[YT Background] Failed to set sidePanel behavior on startup:",
+          error,
+        ),
+      );
+  }
+});
+
+function setupAlarms() {
+  chrome.alarms.clearAll(() => {
+    chrome.alarms.create("fetchTasks", { periodInMinutes: 2 });
+    chrome.alarms.create("submitBatchBackup", { periodInMinutes: 1 });
+    chrome.alarms.create("autoCycle", { periodInMinutes: 5 });
+    chrome.alarms.create("apiHealthProbe", { periodInMinutes: 1 });
+    chrome.alarms.create("reconcileStudioTabs", { periodInMinutes: 1 });
+  });
+}
+
+let submitInterval = null;
+function startSubmissionLoop() {
+  if (submitInterval) clearInterval(submitInterval);
+  submitInterval = setInterval(() => {
+    submitRealtimeData().catch((err) =>
+      console.error("[YT Background] submitRealtimeData interval:", err),
+    );
+  }, 10000);
+}
+startSubmissionLoop();
+
+chrome.alarms.onAlarm.addListener((alarm) => {
+  const run = async () => {
+    if (alarm.name === "fetchTasks") {
+      await fetchRealtimeTasks();
+    } else if (alarm.name === "apiHealthProbe") {
+      await probeSeedingApiHealth();
+    } else if (alarm.name === "submitBatchBackup") {
+      await submitRealtimeData();
+    } else if (alarm.name === "autoCycle") {
+      await handleAutoCycle();
+    } else if (alarm.name === "reconcileStudioTabs") {
+      await reconcileChannelsWithoutOpenTabs();
+    }
+  };
+  run().catch((err) =>
+    console.error(`[YT Background] alarm ${alarm.name}:`, err),
+  );
+});
+
+let fetchTasksDebounceTimer = null;
+chrome.storage.onChanged.addListener((changes, namespace) => {
+  if (namespace === "local" && changes.channels) {
+    if (fetchTasksDebounceTimer) clearTimeout(fetchTasksDebounceTimer);
+    fetchTasksDebounceTimer = setTimeout(() => {
+      fetchTasksDebounceTimer = null;
+      fetchRealtimeTasks().catch((err) =>
+        console.error(
+          "[YT Background] fetchRealtimeTasks on channels change:",
+          err,
+        ),
+      );
+    }, 8000);
+  }
+});
+
+async function parseApiJsonResponse(response) {
+  const text = await response.text();
+  try {
+    return { json: JSON.parse(text), raw: text };
+  } catch {
+    return { json: null, raw: text };
+  }
+}
+
+function apiFailureMessage(json, response, raw) {
+  if (json?.message) return json.message;
+  if (json?.error_code !== undefined) return `error_code=${json.error_code}`;
+  if (!response.ok) {
+    const body = String(raw || "").trim();
+    return body
+      ? `HTTP ${response.status}: ${body.slice(0, 200)}`
+      : `HTTP ${response.status}`;
+  }
+  if (raw) return raw.slice(0, 200);
+  return "Phản hồi API không hợp lệ";
+}
+
+/**
+ * Ghi kết quả gọi API vào state (apiA / apiB). Telegram chỉ khi phase đổi ok→error.
+ */
+async function recordApiCallResult(apiLabel, failureCtx, result) {
+  const ok = !!result.ok;
+  let message = "";
+  let status = 0;
+  let errorCode;
+
+  if (result.error) {
+    message = result.error.message || String(result.error);
+    status = 0;
+  } else if (!ok) {
+    message = apiFailureMessage(result.json, result.response, result.raw);
+    status = result.response?.status ?? 0;
+    errorCode = result.json?.error_code;
+  } else {
+    status = result.response?.status ?? 200;
+  }
+
+  console.warn(
+    `[YT Background] ${apiLabel} ${ok ? "OK" : "FAIL"}:`,
+    ok ? `HTTP ${status}` : message,
+  );
+
+  const { apiHost } = await getApiConfig();
+  const stateResult = await ApiCallState.applyFromApiLabel(
+    apiLabel,
+    {
+      ok,
+      status,
+      message,
+      apiLabel,
+      errorCode,
+      notifyOnTransition: result.notifyOnTransition !== false,
+      forceNotify: !!result.forceNotify,
+      isTest: !!result.isTest,
+    },
+    {
+      message,
+      status,
+      host: apiHost,
+      errorCode,
+      ...failureCtx,
+    },
+  );
+
+  if (!ok) {
+    await StudioTabRegistry.writeExtensionDebugLog({
+      kind: "api_failure",
+      apiLabel,
+      message,
+      status,
+      phase: stateResult.newPhase,
+      transitioned: stateResult.transitioned,
+      telegram: stateResult.telegram,
+    });
+  }
+
+  return stateResult.telegram || { sent: false, skipped: true };
+}
+
+/**
+ * Gọi API A tối thiểu — luôn chạy kể cả không có kênh active (để bắt 404 / mất mạng).
+ */
+async function probeSeedingApiHealth(options = {}) {
+  const { apiBase, apiKey } = await getApiConfig();
+  if (!apiBase || !apiKey) {
+    return {
+      ok: false,
+      status: 0,
+      message: "Chưa cấu hình API URL hoặc API Key (tab Cài đặt)",
+      telegram: { sent: false, skipped: true },
+    };
+  }
+
+  const url = `${apiBase}/realtime-view-orders?format=channels&page=1&limit=1`;
+  console.warn("[YT Background] API health probe GET", url);
+
+  const stored = await chrome.storage.local.get({
+    channels: {},
+    realtimeTasks: [],
+  });
+  const channels = stored.channels || {};
+  const channelIds = await getActiveChannelIds(channels);
+  const failureCtx = buildApiAFailureContext(
+    channels,
+    channelIds,
+    stored.realtimeTasks || [],
+  );
+
+  try {
+    const response = await fetch(url, {
+      method: "GET",
+      headers: {
+        "X-Api-Key": apiKey,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+    });
+    const { json, raw } = await parseApiJsonResponse(response);
+
+    if (!json || !response.ok || json.error_code !== 0 || !json.data) {
+      const message = apiFailureMessage(json, response, raw);
+      const status = response.status ?? 0;
+      if (options.forceTelegram) {
+        const telegram = await recordApiCallResult(API_LABEL_A, failureCtx, {
+          ok: false,
+          response,
+          json,
+          raw,
+          forceNotify: true,
+        });
+        return { ok: false, status, message, telegram };
+      }
+      console.warn("[YT Background] API health probe failed:", message);
+      return {
+        ok: false,
+        status,
+        message,
+        telegram: { sent: false, skipped: true },
+      };
+    }
+
+    return { ok: true, status: response.status, telegram: { sent: false } };
+  } catch (err) {
+    if (options.forceTelegram) {
+      const telegram = await recordApiCallResult(API_LABEL_A, failureCtx, {
+        ok: false,
+        error: err,
+        forceNotify: true,
+      });
+      return {
+        ok: false,
+        status: 0,
+        message: err.message || String(err),
+        telegram,
+      };
+    }
+    console.warn("[YT Background] API health probe error:", err);
+    return {
+      ok: false,
+      status: 0,
+      message: err.message || String(err),
+      telegram: { sent: false, skipped: true },
+    };
+  }
+}
+
+/**
+ * API A: Fetch active Realtime View Tasks (realtime-view-orders)
+ */
+async function fetchRealtimeTasks() {
+  let channelIds = [];
+  let channels = {};
+  let realtimeTasks = [];
+
+  try {
+    await ensureApiBaseFingerprintSync();
+    const { apiBase, apiKey } = await getApiConfig();
+    if (!apiBase || !apiKey) {
+      return;
+    }
+
+    const result = await chrome.storage.local.get({
+      channels: {},
+      realtimeTasks: [],
+    });
+    channels = result.channels || {};
+    realtimeTasks = result.realtimeTasks || [];
+    channelIds = await getActiveChannelIds(channels);
+
+    if (channelIds.length === 0) {
+      await writeSyncStatus(
+        SYNC_REASON.NO_ACTIVE_CHANNELS,
+        "Cần tab Studio explore + analytics trong 10 phút",
+      );
+    }
+
+    const failureCtx = buildApiAFailureContext(
+      channels,
+      channelIds,
+      realtimeTasks,
+    );
+
+    const params = new URLSearchParams();
+    params.append("format", "channels");
+    params.append("page", "1");
+    params.append("limit", "100");
+    channelIds.forEach((id) => params.append("channel_ids[]", id));
+
+    const url = `${apiBase}/realtime-view-orders?${params.toString()}`;
+    console.warn("[YT Background] API A GET", url);
+
+    const response = await fetch(url, {
+      method: "GET",
+      headers: {
+        "X-Api-Key": apiKey,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+    });
+
+    const { json, raw } = await parseApiJsonResponse(response);
+
+    if (!json || !response.ok || json.error_code !== 0 || !json.data) {
+      if (channelIds.length === 0) {
+        await chrome.storage.local.set({ realtimeTasks: [] });
+      }
+      await recordApiCallResult(API_LABEL_A, failureCtx, {
+        ok: false,
+        response,
+        json,
+        raw,
+      });
+      return;
+    }
+
+    await recordApiCallResult(API_LABEL_A, failureCtx, {
+      ok: true,
+      response,
+      json,
+      raw,
+    });
+
+    if (channelIds.length === 0) {
+      await chrome.storage.local.set({ realtimeTasks: [] });
+      return;
+    }
+
+    const tasks = json.data.channels || [];
+    await chrome.storage.local.set({
+      realtimeTasks: tasks,
+      lastTaskFetch: new Date().toISOString(),
+    });
+    if (tasks.length === 0) {
+      await writeSyncStatus(
+        SYNC_REASON.NO_TASKS,
+        "API A OK nhưng không có đơn realtime cho kênh đang active",
+      );
+    }
+  } catch (err) {
+    console.error(
+      "[YT Background] Failed to fetch realtime-view-orders (API A):",
+      err,
+    );
+    const failureCtx = buildApiAFailureContext(
+      channels,
+      channelIds,
+      realtimeTasks,
+    );
+    await recordApiCallResult(API_LABEL_A, failureCtx, {
+      ok: false,
+      error: err,
+    });
+  }
+}
+
+/**
+ * API B: Submit matched realtime views to batch endpoint
+ */
+async function submitRealtimeData() {
+  let failureCtx = { activeChannels: [], affectedOrders: [] };
+
+  try {
+    await ensureApiBaseFingerprintSync();
+    const { apiBase, apiKey } = await getApiConfig();
+    if (!apiBase || !apiKey) {
+      await writeSyncStatus(
+        SYNC_REASON.NO_API_CONFIG,
+        "Chưa cấu hình API Endpoint hoặc API Key",
+      );
+      return;
+    }
+
+    const result = await chrome.storage.local.get({
+      channels: {},
+      realtimeTasks: [],
+      lastSubmittedPayloadString: "",
+    });
+    const channels = result.channels || {};
+    const tasks = result.realtimeTasks || [];
+    const lastSubmittedPayloadString = result.lastSubmittedPayloadString || "";
+
+    if (tasks.length === 0) {
+      await writeSyncStatus(
+        SYNC_REASON.NO_TASKS,
+        "Chưa có đơn realtime — kiểm tra API A hoặc kênh active",
+      );
+      return;
+    }
+
+    const openStudioIds = new Set(await getOpenStudioChannelIds());
+    const payloadChannels = [];
+
+    tasks.forEach((task) => {
+      const channelId = task.channel_id;
+      const channel = channels[channelId];
+      if (!channel) return;
+
+      if (!openStudioIds.has(channelId)) return;
+
+      const lastActiveTime = channel.lastActive
+        ? new Date(channel.lastActive)
+        : null;
+      const isOnline = lastActiveTime
+        ? Date.now() - lastActiveTime < CHANNEL_RECENT_ACTIVE_MS
+        : false;
+      if (!isOnline) return;
+
+      const latestHistory = channel.history && channel.history[0];
+      const videosSummary = latestHistory
+        ? latestHistory.videosSummary || []
+        : [];
+
+      const videosPayload = [];
+      const videoById = new Map(
+        videosSummary.map((item) => [item.videoId, item]),
+      );
+
+      task.videos.forEach((v) => {
+        const matchedVideo = videoById.get(v.video_id);
+        const viewCount48h = matchedVideo ? matchedVideo.views48h || 0 : 0;
+        const views60m = matchedVideo ? matchedVideo.views60m || 0 : 0;
+
+        videosPayload.push({
+          order_id: v.order_id,
+          video_id: v.video_id,
+          view_count: viewCount48h,
+          hourly_views: views60m,
+        });
+      });
+
+      if (videosPayload.length > 0) {
+        payloadChannels.push({
+          channel_id: channelId,
+          videos: videosPayload,
+        });
+      }
+    });
+
+    if (payloadChannels.length === 0) {
+      await writeSyncStatus(
+        SYNC_REASON.NO_PAYLOAD,
+        "Chưa có view từ Studio (mở đúng trang analytics explore LATEST_ACTIVITY)",
+      );
+      return;
+    }
+
+    const payload = { channels: payloadChannels };
+    failureCtx = buildApiBFailureContext(channels, payloadChannels);
+    const currentPayloadString = JSON.stringify(payload);
+    if (currentPayloadString === lastSubmittedPayloadString) {
+      await writeSyncStatus(
+        SYNC_REASON.DEDUP,
+        "View không đổi — giữ lần gửi trước",
+      );
+      return;
+    }
+
+    const response = await fetch(`${apiBase}/realtime-view-data/batch`, {
+      method: "POST",
+      headers: {
+        "X-Api-Key": apiKey,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+
+    const { json, raw } = await parseApiJsonResponse(response);
+
+    if (!json || !response.ok || json.error_code !== 0) {
+      const failMessage = apiFailureMessage(json, response, raw);
+      await chrome.storage.local.set({
+        lastSubmitTime: new Date().toISOString(),
+        lastSubmitStatus: failMessage,
+      });
+      await writeSyncStatus(SYNC_REASON.ERROR, failMessage);
+      await recordApiCallResult(API_LABEL_B, failureCtx, {
+        ok: false,
+        response,
+        json,
+        raw,
+      });
+      return;
+    }
+
+    await recordApiCallResult(API_LABEL_B, failureCtx, {
+      ok: true,
+      response,
+      json,
+      raw,
+    });
+
+    const successMessage =
+      json.message || (json.error_code === 0 ? "Success" : "Failed");
+    await chrome.storage.local.set({
+      lastSubmitTime: new Date().toISOString(),
+      lastSubmitStatus: successMessage,
+      lastSubmitPayload: payload,
+      lastSubmittedPayloadString: currentPayloadString,
+    });
+    await writeSyncStatus(SYNC_REASON.SUCCESS, successMessage);
+  } catch (err) {
+    console.error(
+      "[YT Background] Failed to submit realtime batch data (API B):",
+      err,
+    );
+    const failMessage = err.message || String(err);
+    await chrome.storage.local.set({
+      lastSubmitTime: new Date().toISOString(),
+      lastSubmitStatus: failMessage,
+    });
+    await writeSyncStatus(SYNC_REASON.ERROR, failMessage);
+    await recordApiCallResult(API_LABEL_B, failureCtx, {
+      ok: false,
+      error: err,
+    });
+  }
+}
+
+async function handleAutoCycle() {
+  try {
+    const result = await chrome.storage.local.get({
+      autoCycleEnabled: false,
+      lastCycleIndex: 0,
+    });
+    if (!result.autoCycleEnabled) {
+      return;
+    }
+
+    const tabs = await new Promise((resolve) => {
+      chrome.tabs.query({ url: "*://studio.youtube.com/channel/*" }, (res) => {
+        resolve(res || []);
+      });
+    });
+
+    if (tabs.length === 0) {
+      return;
+    }
+
+    let nextIndex = (result.lastCycleIndex + 1) % tabs.length;
+    if (nextIndex >= tabs.length || nextIndex < 0) {
+      nextIndex = 0;
+    }
+
+    const tab = tabs[nextIndex];
+
+    if (tab.windowId) {
+      await new Promise((resolve) => {
+        chrome.windows.update(tab.windowId, { focused: true }, () => resolve());
+      });
+    }
+
+    await new Promise((resolve) => {
+      chrome.tabs.update(tab.id, { active: true }, () => resolve());
+    });
+
+    await new Promise((resolve) => {
+      chrome.tabs.reload(tab.id, {}, () => resolve());
+    });
+
+    await chrome.storage.local.set({ lastCycleIndex: nextIndex });
+  } catch (err) {
+    console.error("[YT Background] Auto-Cycle failed:", err);
+  }
+}
