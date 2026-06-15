@@ -858,7 +858,7 @@ async function sendTelegramServerErrorTest(options = {}) {
 
     message,
 
-    host: options.host || "staging.mksoft.io:8887",
+    host: options.host || "seeding-api.gmasocial.net",
 
     activeChannels: options.activeChannels || [],
 

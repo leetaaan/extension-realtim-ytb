@@ -186,7 +186,7 @@ async function writeSyncStatus(reason, detail = "") {
 }
 
 /** Host mặc định — khớp host_permissions trong manifest.json */
-const DEFAULT_API_ENDPOINT = "";
+const DEFAULT_API_ENDPOINT = "https://seeding-api.gmasocial.net";
 const API_PUBLIC_PATH = "/ytb-like/api/v1/public";
 
 function normalizeApiEndpoint(raw) {
@@ -195,7 +195,11 @@ function normalizeApiEndpoint(raw) {
 }
 
 function buildApiBase(endpoint) {
-  return `${normalizeApiEndpoint(endpoint)}${API_PUBLIC_PATH}`;
+  const normalized = normalizeApiEndpoint(endpoint);
+  if (!/^https?:\/\//i.test(normalized)) {
+    return "";
+  }
+  return `${normalized}${API_PUBLIC_PATH}`;
 }
 
 async function getApiConfig() {
@@ -1214,7 +1218,11 @@ async function submitChannelHeartbeat() {
       lastHeartbeatTime: new Date().toISOString(),
       lastHeartbeatChannelIds: channelIds,
     });
-    console.warn("[YT Background] channel-heartbeat OK:", channelIds.length, "kênh");
+    console.warn(
+      "[YT Background] channel-heartbeat OK:",
+      channelIds.length,
+      "kênh",
+    );
   } catch (err) {
     console.error("[YT Background] channel-heartbeat error:", err);
   }
