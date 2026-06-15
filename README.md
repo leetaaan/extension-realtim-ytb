@@ -112,8 +112,8 @@ popup.html (Side Panel) — hiển thị trạng thái
 | Alarm | Chu kỳ | Việc làm |
 |---|---|---|
 | `fetchTasks` | 2 phút | Gọi API A — lấy danh sách đơn realtime |
-| `submitBatchBackup` | 1 phút | Gọi API B — gửi view (backup) |
-| `submitInterval` | ~30 giây | Gọi API B — gửi view (chính) |
+| `submitInterval` | 30 giây | Gọi API B — gửi view batch |
+| `channelHeartbeat` | 1 phút | POST `/channel-heartbeat` — báo kênh đang active |
 | `apiHealthProbe` | 1 phút | Probe health API A |
 | `autoCycle` | 5 phút | Đảo tab Studio |
 | `reconcileStudioTabs` | 1 phút | Kiểm tra tab đóng nhưng chưa báo |
@@ -140,8 +140,20 @@ Header: X-Api-Key: <apiKey>
 ```
 POST /realtime-view-data/batch
 Header: X-Api-Key: <apiKey>
-Body: { channels: [{ channel_id, videos: [{ order_id, video_id, views_48h, views_60m }] }] }
+Body: { channels: [{ channel_id, videos: [{ order_id, video_id, view_count, hourly_views }] }] }
 ```
+
+Chu kỳ gửi: **30 giây** (bỏ qua nếu payload trùng lần trước).
+
+### Channel heartbeat
+
+```
+POST /channel-heartbeat
+Header: X-Api-Key: <apiKey>
+Body: { "channel_ids": ["UC...", "..."] }
+```
+
+Chu kỳ: **1 phút** — gửi danh sách kênh đang active (tab Studio mở + analytics trong 10 phút).
 
 ### Alert API — Cảnh báo Telegram (relay backend)
 

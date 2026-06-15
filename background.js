@@ -160,6 +160,9 @@ const API_LABEL_A = "API A — GET realtime-view-orders";
 const API_LABEL_B = "API B — POST realtime-view-data/batch";
 const API_BASE_FINGERPRINT_KEY = "apiBaseFingerprint";
 
+/** Gửi view batch — tối thiểu 30s/lần (tránh spam API B). */
+const SUBMIT_BATCH_INTERVAL_MS = 30 * 1000;
+
 const CHANNEL_RECENT_ACTIVE_MS = 600000;
 
 const SYNC_REASON = {
@@ -620,6 +623,9 @@ chrome.runtime.onInstalled.addListener((details) => {
   fetchRealtimeTasks().catch((err) =>
     console.error("[YT Background] fetchRealtimeTasks onInstalled:", err),
   );
+  submitChannelHeartbeat().catch((err) =>
+    console.error("[YT Background] submitChannelHeartbeat onInstalled:", err),
+  );
 
   if (
     chrome.sidePanel &&
@@ -649,6 +655,9 @@ chrome.runtime.onStartup.addListener(() => {
   fetchRealtimeTasks().catch((err) =>
     console.error("[YT Background] fetchRealtimeTasks onStartup:", err),
   );
+  submitChannelHeartbeat().catch((err) =>
+    console.error("[YT Background] submitChannelHeartbeat onStartup:", err),
+  );
 
   if (
     chrome.sidePanel &&
@@ -668,7 +677,7 @@ chrome.runtime.onStartup.addListener(() => {
 function setupAlarms() {
   chrome.alarms.clearAll(() => {
     chrome.alarms.create("fetchTasks", { periodInMinutes: 2 });
-    chrome.alarms.create("submitBatchBackup", { periodInMinutes: 1 });
+    chrome.alarms.create("channelHeartbeat", { periodInMinutes: 1 });
     chrome.alarms.create("autoCycle", { periodInMinutes: 5 });
     chrome.alarms.create("apiHealthProbe", { periodInMinutes: 1 });
     chrome.alarms.create("reconcileStudioTabs", { periodInMinutes: 1 });
@@ -682,7 +691,7 @@ function startSubmissionLoop() {
     submitRealtimeData().catch((err) =>
       console.error("[YT Background] submitRealtimeData interval:", err),
     );
-  }, 10000);
+  }, SUBMIT_BATCH_INTERVAL_MS);
 }
 startSubmissionLoop();
 
@@ -692,8 +701,8 @@ chrome.alarms.onAlarm.addListener((alarm) => {
       await fetchRealtimeTasks();
     } else if (alarm.name === "apiHealthProbe") {
       await probeSeedingApiHealth();
-    } else if (alarm.name === "submitBatchBackup") {
-      await submitRealtimeData();
+    } else if (alarm.name === "channelHeartbeat") {
+      await submitChannelHeartbeat();
     } else if (alarm.name === "autoCycle") {
       await handleAutoCycle();
     } else if (alarm.name === "reconcileStudioTabs") {
@@ -1159,6 +1168,55 @@ async function submitRealtimeData() {
       ok: false,
       error: err,
     });
+  }
+}
+
+/**
+ * POST channel-heartbeat — báo server các kênh extension đang theo dõi (1 phút/lần).
+ */
+async function submitChannelHeartbeat() {
+  try {
+    await ensureApiBaseFingerprintSync();
+    const { apiBase, apiKey } = await getApiConfig();
+    if (!apiBase || !apiKey) {
+      return;
+    }
+
+    const stored = await chrome.storage.local.get({ channels: {} });
+    const channels = stored.channels || {};
+    const channelIds = await getActiveChannelIds(channels);
+    if (channelIds.length === 0) {
+      return;
+    }
+
+    const url = `${apiBase}/channel-heartbeat`;
+    console.warn("[YT Background] channel-heartbeat POST", url, channelIds);
+
+    const response = await fetch(url, {
+      method: "POST",
+      headers: {
+        "X-Api-Key": apiKey,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ channel_ids: channelIds }),
+    });
+
+    const { json, raw } = await parseApiJsonResponse(response);
+    if (!response.ok || (json?.error_code != null && json.error_code !== 0)) {
+      console.warn(
+        "[YT Background] channel-heartbeat failed:",
+        apiFailureMessage(json, response, raw),
+      );
+      return;
+    }
+
+    await chrome.storage.local.set({
+      lastHeartbeatTime: new Date().toISOString(),
+      lastHeartbeatChannelIds: channelIds,
+    });
+    console.warn("[YT Background] channel-heartbeat OK:", channelIds.length, "kênh");
+  } catch (err) {
+    console.error("[YT Background] channel-heartbeat error:", err);
   }
 }
 
