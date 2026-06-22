@@ -29,7 +29,7 @@ Chrome extension (MV3) đồng bộ **view realtime** từ YouTube Studio Analyt
 1. Mở Chrome → `chrome://extensions`
 2. Bật **Developer mode**
 3. Chọn **Load unpacked**
-4. Chọn thư mục `extension/` trong repo này
+4. Chọn thư mục gốc repo extension này (`yt-studio-realtime-tracker-extension/`)
 5. Click icon extension → mở **Side Panel**
 
 Sau khi sửa code, bấm **Reload** trên `chrome://extensions`.
@@ -225,7 +225,7 @@ Script `build-store-zip.ps1` đóng gói extension thành file zip để upload 
 
 ### Cách 1 — qua npm (khuyến nghị)
 
-Mở terminal tại **thư mục gốc repo** (`Banana/`):
+Mở terminal tại **thư mục gốc extension** (`yt-studio-realtime-tracker-extension/`):
 
 ```bash
 npm run build:extension
@@ -234,22 +234,17 @@ npm run build:extension
 Lệnh này chạy:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File extension/build-store-zip.ps1
+powershell -ExecutionPolicy Bypass -File ./build-store-zip.ps1
 ```
+
+> Không cần `npm install` — repo không có dependency npm, chỉ dùng script trên để gọi PowerShell cho tiện.
 
 ### Cách 2 — chạy PowerShell trực tiếp
 
 **PowerShell** (Windows):
 
 ```powershell
-cd C:\Users\Admin\Desktop\GEMINI\Banana
-powershell -ExecutionPolicy Bypass -File extension\build-store-zip.ps1
-```
-
-Hoặc đứng trong thư mục `extension/`:
-
-```powershell
-cd C:\Users\Admin\Desktop\GEMINI\Banana\extension
+cd D:\reup\yt-studio-realtime-tracker-extension
 powershell -ExecutionPolicy Bypass -File .\build-store-zip.ps1
 ```
 
@@ -257,7 +252,7 @@ powershell -ExecutionPolicy Bypass -File .\build-store-zip.ps1
 
 | | |
 |---|---|
-| **File output** | `dist/yt-studio-realtime-tracker.zip` (cùng cấp thư mục `extension/`) |
+| **File output** | `../dist/yt-studio-realtime-tracker.zip` (thư mục `dist/` cùng cấp với repo extension) |
 | **Upload** | [Chrome Web Store Developer Dashboard](https://chrome.google.com/webstore/devconsole) |
 
 Khi thành công, terminal in:
