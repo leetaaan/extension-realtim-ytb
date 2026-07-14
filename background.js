@@ -25,16 +25,6 @@ async function getOpenStudioChannelIds() {
   return [...ids];
 }
 
-function buildTabClosedAlertContext(channels, closedChannelId, realtimeTasks) {
-  return {
-    affectedOrders: TelegramAlertFormat.buildAffectedOrdersFromTasks(
-      realtimeTasks,
-      channels,
-      [closedChannelId],
-    ),
-  };
-}
-
 async function markChannelTabClosed(channelId, at) {
   const id = AuthLogoutUtils.normalizeChannelId(channelId);
   if (!id) return;
@@ -79,18 +69,8 @@ async function handleStudioTabClosed(studioInfo, options = {}) {
       return;
     }
 
-    if (await StudioTabRegistry.wasTabClosedNotifyRecent(channelId)) {
-      await StudioTabRegistry.writeExtensionDebugLog({
-        kind: "tab_closed_skipped",
-        channelId,
-        reason: "dedup",
-      });
-      return;
-    }
-
     const stored = await chrome.storage.local.get({
       channels: {},
-      realtimeTasks: [],
     });
     const channels = stored.channels || {};
 
@@ -105,51 +85,18 @@ async function handleStudioTabClosed(studioInfo, options = {}) {
 
     const channelName =
       studioInfo.channelName || channels[channelId].channelName || "";
-    const remainingIds = openIds.filter((id) => id !== channelId);
-    const remainingChannels = TelegramAlertFormat.buildActiveChannelSummaries(
-      channels,
-      remainingIds,
-    );
-    const orderCtx = buildTabClosedAlertContext(
-      channels,
-      channelId,
-      stored.realtimeTasks || [],
-    );
 
     await chrome.storage.local.set({ channels });
     await markChannelTabClosed(channelId);
-
-    const hasRealtimeOrders = (orderCtx.affectedOrders || []).length > 0;
-    if (!options.forceNotify && !options.isTest && !hasRealtimeOrders) {
-      await StudioTabRegistry.writeExtensionDebugLog({
-        kind: "tab_closed_skipped",
-        channelId,
-        reason: "no_realtime_orders",
-      });
-      console.warn(
-        `[YT Background] Studio tab closed for ${channelName || channelId}; bỏ qua Telegram (không có đơn realtime)`,
-      );
-      return;
-    }
-
-    const telegram = await notifyTabClosed({
-      channelId,
-      channelName,
-      remainingChannels,
-      ...orderCtx,
-    });
 
     await StudioTabRegistry.writeExtensionDebugLog({
       kind: "tab_closed",
       channelId,
       source: options.source || "tabs",
-      telegram,
-      remainingIds,
     });
 
     console.warn(
-      `[YT Background] Studio tab closed for ${channelName || channelId}; telegram:`,
-      telegram,
+      `[YT Background] Studio tab closed for ${channelName || channelId}; đã đánh dấu, không gửi Telegram`,
     );
   } finally {
     tabCloseNotifyInFlight.delete(channelId);

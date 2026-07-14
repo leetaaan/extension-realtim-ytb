@@ -196,46 +196,6 @@ const AUTH_LOGOUT_REASON_LABELS = {
   unknown: "Không xác định",
 };
 
-function buildTabClosedAlertText(details = {}) {
-  const { resolveChannelLabel } = getChannelNameUtils();
-  const channelLabel = resolveChannelLabel(
-    details.channelName,
-    details.channelId,
-  );
-  const lines = [
-    details.isTest
-      ? "🧪 <b>[YT Extension] TEST — Đã đóng tab YouTube Studio</b>"
-      : "📴 <b>[YT Extension] Đã đóng tab YouTube Studio</b>",
-    "",
-    channelLabel
-      ? `📺 Kênh vừa mất tab: ${escapeTelegramHtml(channelLabel)}`
-      : "📺 Kênh vừa mất tab: <i>(chưa lấy được tên kênh)</i>",
-    `🆔 ID: <code>${escapeTelegramHtml(details.channelId || "?")}</code>`,
-    `🕐 Thời gian: ${formatVietnamTime()}`,
-  ];
-
-  const remaining = details.remainingChannels || [];
-  if (remaining.length > 0) {
-    lines.push("");
-    lines.push(`✅ <b>Tab Studio còn mở (${remaining.length}):</b>`);
-    remaining.forEach((ch) => {
-      lines.push(formatChannelListLine(ch));
-    });
-  } else {
-    lines.push("");
-    lines.push("<i>Không còn tab Studio channel nào đang mở.</i>");
-  }
-
-  appendOrderSection(lines, details.affectedOrders);
-
-  lines.push("");
-  lines.push(
-    "<i>Mở lại trang analytics Studio của kênh để tiếp tục đồng bộ realtime.</i>",
-  );
-
-  return lines.join("\n");
-}
-
 function buildAuthLogoutAlertText(details = {}) {
   const { resolveChannelLabel } = getChannelNameUtils();
   const channelLabel = resolveChannelLabel(
@@ -364,7 +324,6 @@ const TelegramAlertFormat = {
   buildServerFailureAlertText,
   buildServerRecoveryAlertText,
   buildAuthLogoutAlertText,
-  buildTabClosedAlertText,
   AUTH_LOGOUT_REASON_LABELS,
   getSampleAlertContext,
   MAX_CHANNELS_IN_ALERT,

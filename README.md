@@ -12,7 +12,6 @@ Chrome extension (MV3) đồng bộ **view realtime** từ YouTube Studio Analyt
 - Tự động đảo tab Studio mỗi 5 phút (có thể bật/tắt)
 - Cảnh báo khi:
   - API server lỗi / phục hồi
-  - Đóng tab Studio của kênh còn đơn realtime
 
 ---
 
@@ -173,15 +172,15 @@ const REALTIME_NOTIFY_PATH = "/realtime-notify";
 
 **Response mong đợi:** HTTP 2xx, `{ "error_code": 0, "message": "Success", "data": { "sent": true } }`.
 
-### Mẫu payload alert (đóng tab)
+### Mẫu payload alert
 
 ```json
 {
-  "message": "📴 <b>[YT Extension] Đã đóng tab YouTube Studio</b>\n\n📺 Kênh vừa mất tab: Zap Zap\n🆔 ID: <code>UCxnw_kSqpI7KMUGf7BZsDBQ</code>\n..."
+  "message": "🚨 <b>[YT Extension] Server realtime lỗi</b>\n\n📡 API: <code>API B — POST realtime-view-data/batch</code>\n..."
 }
 ```
 
-Emoji (`📴`, `📺`, `✅`…) là UTF-8 — gửi nguyên trong JSON, Telegram hiển thị bình thường.
+Emoji (`🚨`, `📡`, `✅`…) là UTF-8 — gửi nguyên trong JSON, Telegram hiển thị bình thường.
 
 ---
 
@@ -191,7 +190,6 @@ Emoji (`📴`, `📺`, `✅`…) là UTF-8 — gửi nguyên trong JSON, Telegra
 |---|---|---|
 | Server lỗi | API A/B chuyển ok → error | HTTP: 3 phút; app error: 90 giây |
 | Server phục hồi | error → ok | 3 phút / API |
-| Đóng tab Studio | Tab đóng + kênh còn đơn realtime | 2 phút / kênh |
 | Gmail logout | *(tắt mặc định)* | — |
 
 Template message nằm trong `telegram-alert-format.js`.
