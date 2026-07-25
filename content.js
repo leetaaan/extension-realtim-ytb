@@ -415,15 +415,30 @@
     return originalXHRSend.apply(this, arguments);
   };
 
+  function sendHeartbeatTrigger(info) {
+    if (!info.channelId || info.channelId === "unknown") return;
+    window.postMessage(
+      {
+        type: "YOUTUBE_HEARTBEAT_TRIGGER",
+        channelId: info.channelId,
+        channelName: info.channelName || "",
+      },
+      "*",
+    );
+  }
+
   let heartbeatInterval = null;
 
   function startHeartbeat() {
     if (heartbeatInterval) clearInterval(heartbeatInterval);
-    sendChannelActive(getChannelInfo());
-    heartbeatInterval = setInterval(
-      () => sendChannelActive(getChannelInfo()),
-      HEARTBEAT_MS,
-    );
+    const info = getChannelInfo();
+    sendChannelActive(info);
+    sendHeartbeatTrigger(info);
+    heartbeatInterval = setInterval(() => {
+      const currentInfo = getChannelInfo();
+      sendChannelActive(currentInfo);
+      sendHeartbeatTrigger(currentInfo);
+    }, HEARTBEAT_MS);
   }
 
   function detectAndRegisterChannel() {

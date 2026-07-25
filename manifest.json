@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "YT Studio Realtime Tracker",
-  "version": "1.2.3",
+  "version": "1.3.0",
   "description": "Đồng bộ view realtime từ YouTube Studio Analytics lên server seeding và cảnh báo Telegram khi lỗi hoặc mất tab.",
   "permissions": ["storage", "alarms", "sidePanel", "tabs"],
   "host_permissions": [

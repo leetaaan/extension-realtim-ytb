@@ -3,9 +3,12 @@
 
 const HEARTBEAT_STORAGE_DEBOUNCE_MS = 5000;
 const ANALYTICS_STORAGE_DEBOUNCE_MS = 1500;
+const MERGE_WINDOW_MS = 5 * 60 * 1000;
+const HEARTBEAT_TRIGGER_DEBOUNCE_MS = 1000;
 
 let heartbeatWriteTimer = null;
 let analyticsWriteTimer = null;
+let heartbeatTriggerTimer = null;
 let pendingHeartbeat = null;
 let pendingAnalytics = null;
 let extensionInvalidated = false;
@@ -25,6 +28,7 @@ function handleExtensionInvalidated() {
   window.removeEventListener("message", messageListener);
   if (heartbeatWriteTimer) clearTimeout(heartbeatWriteTimer);
   if (analyticsWriteTimer) clearTimeout(analyticsWriteTimer);
+  if (heartbeatTriggerTimer) clearTimeout(heartbeatTriggerTimer);
 }
 
 function flushHeartbeatWrite() {
@@ -84,6 +88,28 @@ function scheduleHeartbeatWrite(channelId, channelName) {
   );
 }
 
+/**
+ * Merge hai mảng videosSummary theo videoId.
+ * Ưu tiên giá trị từ `incoming` cho các metric nó mang theo.
+ * Giữ nguyên metric không có trong `incoming` từ `existing`.
+ */
+function mergeVideosSummary(existing, incoming) {
+  const map = new Map(existing.map((v) => [v.videoId, { ...v }]));
+  for (const v of incoming) {
+    if (map.has(v.videoId)) {
+      const entry = map.get(v.videoId);
+      if (v.views60m !== undefined) entry.views60m = v.views60m;
+      if (v.views48h !== undefined) entry.views48h = v.views48h;
+      if (v.title && v.title !== "Untitled Video") entry.title = v.title;
+    } else {
+      map.set(v.videoId, { ...v });
+    }
+  }
+  return [...map.values()].sort((a, b) =>
+    a.videoId.localeCompare(b.videoId),
+  );
+}
+
 function flushAnalyticsWrite() {
   if (!isExtensionContextValid()) return;
   analyticsWriteTimer = null;
@@ -118,9 +144,21 @@ function flushAnalyticsWrite() {
 
     const history = channels[channelId].history || [];
     let finalVideosSummary = videosSummary;
+    let mergedInPlace = false;
 
     if (videosSummary.length === 0 && history.length > 0) {
       finalVideosSummary = history[0].videosSummary || [];
+    } else if (videosSummary.length > 0 && history.length > 0) {
+      const lastTime = new Date(history[0].timestamp || 0).getTime();
+      if (Date.now() - lastTime < MERGE_WINDOW_MS) {
+        // Trong cửa sổ 5 phút: merge data từ nhiều tab (overview + detail video)
+        // thay vì overwrite — giữ lại tất cả videoId đã biết.
+        finalVideosSummary = mergeVideosSummary(
+          history[0].videosSummary || [],
+          videosSummary,
+        );
+        mergedInPlace = true;
+      }
     }
 
     const summaryKey = JSON.stringify(finalVideosSummary);
@@ -133,11 +171,19 @@ function flushAnalyticsWrite() {
       }
     }
 
-    history.unshift({
-      timestamp: new Date().toISOString(),
-      videosSummary: finalVideosSummary,
-    });
-    if (history.length > 5) history.length = 5;
+    if (mergedInPlace && history.length > 0) {
+      history[0] = {
+        ...history[0],
+        timestamp: new Date().toISOString(),
+        videosSummary: finalVideosSummary,
+      };
+    } else {
+      history.unshift({
+        timestamp: new Date().toISOString(),
+        videosSummary: finalVideosSummary,
+      });
+      if (history.length > 5) history.length = 5;
+    }
 
     channels[channelId].history = history;
     channels[channelId].lastActive = new Date().toISOString();
@@ -224,6 +270,30 @@ function messageListener(event) {
     } catch (err) {
       console.error("[YT Interceptor] Failed to report auth logout:", err);
     }
+    return;
+  }
+
+  if (event.data.type === "YOUTUBE_HEARTBEAT_TRIGGER") {
+    const channelId = event.data.channelId;
+    if (!channelId || channelId === "unknown") return;
+
+    if (heartbeatTriggerTimer) clearTimeout(heartbeatTriggerTimer);
+    heartbeatTriggerTimer = setTimeout(() => {
+      heartbeatTriggerTimer = null;
+      if (!isExtensionContextValid()) return;
+      try {
+        chrome.runtime
+          .sendMessage({ type: "SUBMIT_HEARTBEAT_NOW", channelId })
+          .catch(() => {
+            /* SW đang khởi động — alarm backup sẽ xử lý */
+          });
+      } catch (err) {
+        console.error(
+          "[YT Interceptor] Failed to send heartbeat trigger:",
+          err,
+        );
+      }
+    }, HEARTBEAT_TRIGGER_DEBOUNCE_MS);
     return;
   }
 

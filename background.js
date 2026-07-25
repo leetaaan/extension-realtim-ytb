@@ -42,11 +42,109 @@ async function markChannelTabClosed(channelId, at) {
   await chrome.storage.local.set({ channels });
 }
 
+/**
+ * Tab analytics chi tiết video: /analytics/.../explore?entity_type=VIDEO
+ * Không phải tab overview kênh → không đánh dấu kênh offline khi đóng.
+ */
+function isVideoDetailAnalyticsUrl(url) {
+  if (!url || !String(url).includes("studio.youtube.com/channel/")) {
+    return false;
+  }
+  try {
+    const u = new URL(url);
+    const path = u.pathname || "";
+    if (!path.includes("/analytics/") || !path.includes("/explore")) {
+      return false;
+    }
+    return u.searchParams.get("entity_type") === "VIDEO";
+  } catch {
+    return false;
+  }
+}
+
 const tabCloseNotifyInFlight = new Set();
 
 async function handleStudioTabClosed(studioInfo, options = {}) {
   const channelId = AuthLogoutUtils.normalizeChannelId(studioInfo?.channelId);
   if (!channelId) return;
+
+  // Tab analytics chi tiết video (entity_type=VIDEO):
+  // Nếu kênh còn tab khác (overview) đang mở → chỉ log, không đánh dấu offline.
+  // Nếu là tab cuối cùng → fall-through để đánh dấu kênh offline như bình thường.
+  if (isVideoDetailAnalyticsUrl(studioInfo?.url || "")) {
+    if (tabCloseNotifyInFlight.has(channelId)) return;
+
+    if (options.delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, options.delayMs));
+    }
+
+    const stored = await chrome.storage.local.get({ channels: {} });
+    const channels = stored.channels || {};
+    const channelName =
+      studioInfo?.channelName ||
+      channels[channelId]?.channelName ||
+      channelId;
+
+    let videoId = "";
+    try {
+      videoId =
+        new URL(studioInfo.url).searchParams.get("entity_id") || "";
+    } catch {
+      /* ignore */
+    }
+
+    const history = channels[channelId]?.history || [];
+    const videosSummary = history[0]?.videosSummary || [];
+    const videoEntry = videoId
+      ? videosSummary.find((v) => v.videoId === videoId)
+      : null;
+    const videoTitle = videoEntry?.title || "";
+
+    const openIds = await getOpenStudioChannelIds();
+    if (openIds.includes(channelId)) {
+      // Kênh vẫn còn tab khác đang theo dõi — log + notify riêng
+      await StudioTabRegistry.writeExtensionDebugLog({
+        kind: "video_detail_tab_closed",
+        channelId,
+        channelName,
+        videoId,
+        videoTitle,
+        url: studioInfo.url,
+        stillOpen: true,
+      });
+      console.warn(
+        `[YT Background] Tab chi tiết video đóng — ${channelName} (${channelId}), videoId=${videoId}; kênh vẫn còn tab khác`,
+      );
+      await notifyVideoDetailTabClosed({
+        channelId,
+        channelName,
+        videoId,
+        videoTitle,
+      });
+      return;
+    }
+
+    // Không còn tab nào cho kênh này — log + notify rồi fall-through đánh dấu offline
+    await StudioTabRegistry.writeExtensionDebugLog({
+      kind: "video_detail_tab_closed",
+      channelId,
+      channelName,
+      videoId,
+      videoTitle,
+      url: studioInfo.url,
+      stillOpen: false,
+    });
+    console.warn(
+      `[YT Background] Tab chi tiết video đóng (tab cuối) — ${channelName} (${channelId}), videoId=${videoId}; đánh dấu kênh offline`,
+    );
+    await notifyVideoDetailTabClosed({
+      channelId,
+      channelName,
+      videoId,
+      videoTitle,
+    });
+    // fall-through → xử lý offline bên dưới
+  }
 
   if (tabCloseNotifyInFlight.has(channelId)) {
     return;
@@ -71,6 +169,7 @@ async function handleStudioTabClosed(studioInfo, options = {}) {
 
     const stored = await chrome.storage.local.get({
       channels: {},
+      realtimeTasks: [],
     });
     const channels = stored.channels || {};
 
@@ -95,9 +194,17 @@ async function handleStudioTabClosed(studioInfo, options = {}) {
       source: options.source || "tabs",
     });
 
+    const affectedOrders = TelegramAlertFormat.buildAffectedOrdersFromTasks(
+      stored.realtimeTasks || [],
+      channels,
+      [channelId],
+    );
+
     console.warn(
       `[YT Background] Studio tab closed for ${channelName || channelId}; đã đánh dấu, không gửi Telegram`,
     );
+
+    // await notifyChannelTabClosed({ channelId, channelName, affectedOrders });
   } finally {
     tabCloseNotifyInFlight.delete(channelId);
   }
@@ -109,6 +216,26 @@ const API_BASE_FINGERPRINT_KEY = "apiBaseFingerprint";
 
 /** Gửi view batch — tối thiểu 30s/lần (tránh spam API B). */
 const SUBMIT_BATCH_INTERVAL_MS = 30 * 1000;
+
+/** Heartbeat ping — 60s/lần. Alarm 1 phút + content script trigger (debounce 55s). */
+const HEARTBEAT_RETRY_ATTEMPTS = 3;
+const HEARTBEAT_RETRY_DELAY_MS = 5 * 1000;
+/** Debounce: tránh ping 2 lần cùng lúc khi alarm + content script cùng fire. */
+const HEARTBEAT_MIN_INTERVAL_MS = 55 * 1000;
+let lastHeartbeatSubmitAt = 0;
+
+async function maybeSubmitChannelHeartbeat(reason = "alarm") {
+  const now = Date.now();
+  if (now - lastHeartbeatSubmitAt < HEARTBEAT_MIN_INTERVAL_MS) {
+    const ago = Math.round((now - lastHeartbeatSubmitAt) / 1000);
+    console.warn(
+      `[heartbeat] skipped (${reason}) — too soon (last ${ago}s ago)`,
+    );
+    return;
+  }
+  lastHeartbeatSubmitAt = now;
+  await submitChannelHeartbeat(reason);
+}
 
 const CHANNEL_RECENT_ACTIVE_MS = 600000;
 
@@ -490,6 +617,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === "SUBMIT_HEARTBEAT_NOW") {
+    maybeSubmitChannelHeartbeat("content_script")
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
   if (message.type === "FETCH_REALTIME_TASKS_NOW") {
     fetchRealtimeTasks()
       .then(() => sendResponse({ ok: true }))
@@ -574,7 +708,7 @@ chrome.runtime.onInstalled.addListener((details) => {
   fetchRealtimeTasks().catch((err) =>
     console.error("[YT Background] fetchRealtimeTasks onInstalled:", err),
   );
-  submitChannelHeartbeat().catch((err) =>
+  maybeSubmitChannelHeartbeat("onInstalled").catch((err) =>
     console.error("[YT Background] submitChannelHeartbeat onInstalled:", err),
   );
 
@@ -606,7 +740,7 @@ chrome.runtime.onStartup.addListener(() => {
   fetchRealtimeTasks().catch((err) =>
     console.error("[YT Background] fetchRealtimeTasks onStartup:", err),
   );
-  submitChannelHeartbeat().catch((err) =>
+  maybeSubmitChannelHeartbeat("onStartup").catch((err) =>
     console.error("[YT Background] submitChannelHeartbeat onStartup:", err),
   );
 
@@ -653,7 +787,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     } else if (alarm.name === "apiHealthProbe") {
       await probeSeedingApiHealth();
     } else if (alarm.name === "channelHeartbeat") {
-      await submitChannelHeartbeat();
+      await maybeSubmitChannelHeartbeat("alarm");
     } else if (alarm.name === "autoCycle") {
       await handleAutoCycle();
     } else if (alarm.name === "reconcileStudioTabs") {
@@ -1123,9 +1257,10 @@ async function submitRealtimeData() {
 }
 
 /**
- * POST channel-heartbeat — báo server các kênh extension đang theo dõi (1 phút/lần).
+ * POST channel-heartbeat — báo server các kênh extension đang theo dõi (60s/lần).
+ * Gọi qua maybeSubmitChannelHeartbeat() để tránh ping trùng.
  */
-async function submitChannelHeartbeat() {
+async function submitChannelHeartbeat(reason = "alarm") {
   try {
     await ensureApiBaseFingerprintSync();
     const { apiBase, apiKey } = await getApiConfig();
@@ -1137,38 +1272,62 @@ async function submitChannelHeartbeat() {
     const channels = stored.channels || {};
     const channelIds = await getActiveChannelIds(channels);
     if (channelIds.length === 0) {
+      console.warn("[heartbeat] skipped — no active channels");
       return;
     }
 
     const url = `${apiBase}/channel-heartbeat`;
-    console.warn("[YT Background] channel-heartbeat POST", url, channelIds);
+    console.warn(
+      `[heartbeat] sent count=${channelIds.length} channels=[${channelIds.join(",")}] at ${new Date().toISOString()} reason=${reason}`,
+    );
 
-    const response = await fetch(url, {
-      method: "POST",
-      headers: {
-        "X-Api-Key": apiKey,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ channel_ids: channelIds }),
-    });
+    let lastErr = null;
+    for (let attempt = 1; attempt <= HEARTBEAT_RETRY_ATTEMPTS; attempt++) {
+      try {
+        const response = await fetch(url, {
+          method: "POST",
+          headers: {
+            "X-Api-Key": apiKey,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ channel_ids: channelIds }),
+        });
 
-    const { json, raw } = await parseApiJsonResponse(response);
-    if (!response.ok || (json?.error_code != null && json.error_code !== 0)) {
-      console.warn(
-        "[YT Background] channel-heartbeat failed:",
-        apiFailureMessage(json, response, raw),
-      );
-      return;
+        const { json, raw } = await parseApiJsonResponse(response);
+        if (
+          !response.ok ||
+          (json?.error_code != null && json.error_code !== 0)
+        ) {
+          const msg = apiFailureMessage(json, response, raw);
+          console.warn(
+            `[heartbeat] FAILED retry ${attempt}/${HEARTBEAT_RETRY_ATTEMPTS}: ${msg}`,
+          );
+          lastErr = new Error(msg);
+        } else {
+          await chrome.storage.local.set({
+            lastHeartbeatTime: new Date().toISOString(),
+            lastHeartbeatChannelIds: channelIds,
+          });
+          console.warn(
+            `[heartbeat] OK count=${channelIds.length} kênh (attempt ${attempt})`,
+          );
+          return;
+        }
+      } catch (err) {
+        lastErr = err;
+        console.warn(
+          `[heartbeat] FAILED retry ${attempt}/${HEARTBEAT_RETRY_ATTEMPTS}: ${err.message}`,
+        );
+      }
+
+      if (attempt < HEARTBEAT_RETRY_ATTEMPTS) {
+        await new Promise((r) => setTimeout(r, HEARTBEAT_RETRY_DELAY_MS));
+      }
     }
 
-    await chrome.storage.local.set({
-      lastHeartbeatTime: new Date().toISOString(),
-      lastHeartbeatChannelIds: channelIds,
-    });
-    console.warn(
-      "[YT Background] channel-heartbeat OK:",
-      channelIds.length,
-      "kênh",
+    console.error(
+      `[heartbeat] all ${HEARTBEAT_RETRY_ATTEMPTS} attempts failed:`,
+      lastErr?.message,
     );
   } catch (err) {
     console.error("[YT Background] channel-heartbeat error:", err);

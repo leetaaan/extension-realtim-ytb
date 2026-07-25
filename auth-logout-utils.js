@@ -78,7 +78,7 @@
         return false;
       }
       const entityType = u.searchParams.get("entity_type");
-      if (entityType && entityType !== "CHANNEL") {
+      if (entityType && entityType !== "CHANNEL" && entityType !== "VIDEO") {
         return false;
       }
       const pathChannelId = extractChannelIdFromStudioUrl(url);

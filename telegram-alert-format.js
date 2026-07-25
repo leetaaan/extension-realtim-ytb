@@ -257,6 +257,72 @@ function buildServerRecoveryAlertText(apiLabel, details = {}) {
   return lines.join("\n");
 }
 
+function buildChannelTabClosedAlertText(details = {}) {
+  const { resolveChannelLabel } = getChannelNameUtils();
+  const channelLabel = resolveChannelLabel(
+    details.channelName,
+    details.channelId,
+  );
+  const lines = [
+    "📴 <b>[YT Extension] Tab kênh Studio đã đóng</b>",
+    "",
+    channelLabel
+      ? `📺 Kênh: ${escapeTelegramHtml(channelLabel)}`
+      : "📺 Kênh: <i>(chưa lấy được tên kênh)</i>",
+    `🆔 Channel ID: <code>${escapeTelegramHtml(details.channelId || "?")}</code>`,
+    `🕐 Thời gian: ${formatVietnamTime()}`,
+  ];
+
+  if (details.affectedOrders && details.affectedOrders.length > 0) {
+    appendOrderSection(lines, details.affectedOrders);
+  }
+
+  lines.push(
+    "",
+    "<i>Đồng bộ realtime đã dừng cho kênh này. Mở lại tab Studio Analytics để tiếp tục.</i>",
+  );
+
+  return lines.join("\n");
+}
+
+function buildVideoDetailTabClosedAlertText(details = {}) {
+  const { resolveChannelLabel } = getChannelNameUtils();
+  const channelLabel = resolveChannelLabel(
+    details.channelName,
+    details.channelId,
+  );
+  const lines = [
+    "⚠️ <b>[YT Extension] Tab chi tiết video đã đóng</b>",
+    "",
+    channelLabel
+      ? `📺 Kênh: ${escapeTelegramHtml(channelLabel)}`
+      : "📺 Kênh: <i>(chưa lấy được tên kênh)</i>",
+    `🆔 Channel ID: <code>${escapeTelegramHtml(details.channelId || "?")}</code>`,
+  ];
+
+  if (details.videoId) {
+    lines.push(
+      `🎬 Video ID: <code>${escapeTelegramHtml(details.videoId)}</code>`,
+    );
+  }
+  if (details.videoTitle && details.videoTitle !== "Untitled Video") {
+    lines.push(`📌 Tiêu đề: ${escapeTelegramHtml(details.videoTitle)}`);
+  }
+
+  lines.push(`🕐 Thời gian: ${formatVietnamTime()}`);
+
+  if (details.affectedOrders && details.affectedOrders.length > 0) {
+    appendOrderSection(lines, details.affectedOrders);
+  }
+
+  lines.push(
+    "",
+    "<i>Video này sẽ không được cập nhật view cho đến khi mở lại tab chi tiết.</i>",
+  );
+
+  return lines.join("\n");
+}
+
 /** Sample data for Node test script (same shape as chrome.storage). */
 function getSampleAlertContext() {
   const channels = {
@@ -324,6 +390,8 @@ const TelegramAlertFormat = {
   buildServerFailureAlertText,
   buildServerRecoveryAlertText,
   buildAuthLogoutAlertText,
+  buildChannelTabClosedAlertText,
+  buildVideoDetailTabClosedAlertText,
   AUTH_LOGOUT_REASON_LABELS,
   getSampleAlertContext,
   MAX_CHANNELS_IN_ALERT,
