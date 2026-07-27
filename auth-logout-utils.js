@@ -40,8 +40,9 @@
     const text = String(raw || "").trim();
     if (!text) return null;
     if (YT_CHANNEL_ID_RE.test(text)) return text;
-    const m = text.match(/(UC[\w-]{22})/);
-    return m && YT_CHANNEL_ID_RE.test(m[1]) ? m[1] : null;
+    if (/^UC[A-Za-z0-9_-]{10,28}$/.test(text)) return text;
+    const m = text.match(/(UC[A-Za-z0-9_-]{10,28})/);
+    return m ? m[1] : null;
   }
 
   function extractChannelIdFromStudioUrl(url) {
@@ -50,57 +51,84 @@
       const u = new URL(url);
       const pathMatch = u.pathname.match(/\/channel\/([^/]+)/i);
       if (pathMatch) {
-        return normalizeChannelId(pathMatch[1]);
+        const segment = decodeURIComponent(pathMatch[1]);
+        return normalizeChannelId(segment) || (segment.startsWith("UC") ? segment : null);
       }
     } catch {
       /* fall through */
     }
     const m = String(url).match(STUDIO_CHANNEL_RE);
-    return m ? normalizeChannelId(m[1]) : null;
+    if (!m) return null;
+    const segment = decodeURIComponent(m[1]);
+    return normalizeChannelId(segment) || (segment.startsWith("UC") ? segment : null);
+  }
+
+  /** Channel ID từ path /channel/UC… hoặc query ?c=UC… (trang /video/…/analytics). */
+  function resolveChannelIdFromStudioUrl(url) {
+    const fromPath = extractChannelIdFromStudioUrl(url);
+    if (fromPath) return fromPath;
+    try {
+      const u = new URL(url);
+      return normalizeChannelId(u.searchParams.get("c"));
+    } catch {
+      return null;
+    }
   }
 
   /**
-   * Tab Studio hợp lệ cho realtime: analytics explore LATEST_ACTIVITY.
-   * Loại URL chỉ tới tab-overview/period-default?c=... (không có /explore).
+   * Tab Studio hợp lệ cho realtime / theo dõi tab.
+   * Mọi trang có /analytics/ trên studio.youtube.com (overview, detail, Advanced mode, Realtime).
    */
   function isStudioRealtimeAnalyticsUrl(url) {
-    if (!url || !String(url).includes("studio.youtube.com/channel/")) {
+    if (!url || !String(url).includes("studio.youtube.com")) {
+      return false;
+    }
+    try {
+      const path = new URL(url).pathname || "";
+      if (/^\/video\/[^/]+\/analytics\//i.test(path)) {
+        return true;
+      }
+      return path.includes("/analytics/");
+    } catch {
+      return false;
+    }
+  }
+
+  function isVideoDetailAnalyticsUrl(url) {
+    if (!url || !String(url).includes("studio.youtube.com")) {
       return false;
     }
     try {
       const u = new URL(url);
       const path = u.pathname || "";
-      if (!path.includes("/analytics/") || !path.includes("/explore")) {
-        return false;
-      }
-      const exploreType = u.searchParams.get("explore_type");
-      if (exploreType && exploreType !== "LATEST_ACTIVITY") {
-        return false;
-      }
-      const entityType = u.searchParams.get("entity_type");
-      if (entityType && entityType !== "CHANNEL" && entityType !== "VIDEO") {
-        return false;
-      }
-      const pathChannelId = extractChannelIdFromStudioUrl(url);
-      if (!pathChannelId) return false;
+      if (/^\/video\/[^/]+\/analytics\//i.test(path)) return true;
+      if (!path.includes("/analytics/")) return false;
+      if (u.searchParams.get("entity_type") === "VIDEO") return true;
       const entityId = u.searchParams.get("entity_id");
-      if (entityId) {
-        const normalizedEntity = normalizeChannelId(entityId);
-        if (normalizedEntity && normalizedEntity !== pathChannelId) {
-          return false;
-        }
-      }
-      const cParam = u.searchParams.get("c");
-      if (cParam) {
-        const normalizedC = normalizeChannelId(cParam);
-        if (normalizedC && normalizedC !== pathChannelId) {
-          return false;
-        }
-      }
-      return true;
+      if (entityId && !normalizeChannelId(entityId)) return true;
+      return false;
     } catch {
       return false;
     }
+  }
+
+  function extractVideoIdFromStudioUrl(url) {
+    if (!url) return null;
+    try {
+      const u = new URL(url);
+      const pathMatch = u.pathname.match(/\/video\/([^/]+)\/analytics\//i);
+      if (pathMatch) return decodeURIComponent(pathMatch[1]);
+      if (isVideoDetailAnalyticsUrl(url)) {
+        return u.searchParams.get("entity_id") || null;
+      }
+    } catch {
+      /* ignore */
+    }
+    return null;
+  }
+
+  function isStudioAnalyticsCaptureUrl(url) {
+    return isStudioRealtimeAnalyticsUrl(url);
   }
 
   function isGoogleSignInUrl(url) {
@@ -174,7 +202,11 @@
     STUDIO_CHANNEL_RE,
     normalizeChannelId,
     extractChannelIdFromStudioUrl,
+    resolveChannelIdFromStudioUrl,
+    extractVideoIdFromStudioUrl,
     isStudioRealtimeAnalyticsUrl,
+    isStudioAnalyticsCaptureUrl,
+    isVideoDetailAnalyticsUrl,
     isGoogleSignInUrl,
     extractChannelIdFromSignInContinue,
     isStudioLogoutNavigation,

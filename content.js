@@ -105,6 +105,571 @@
 
   let cachedChannelInfo = null;
   let cachedChannelHref = "";
+  let cachedJoinRequestChannelId = "";
+  let cachedJoinRequestBody = "";
+
+  function isVideoDetailPage(href) {
+    return AuthLogoutUtils.isVideoDetailAnalyticsUrl(href || window.location.href);
+  }
+
+  function pageVideoId(href) {
+    return AuthLogoutUtils.extractVideoIdFromStudioUrl(href || window.location.href);
+  }
+
+  function isExcludedChannelElement(el) {
+    return Boolean(
+      el?.closest?.("ytcp-navigation-drawer, ytcp-channel-picker, ytcp-account-switcher"),
+    );
+  }
+
+  function normalizeUc(raw) {
+    const resolved = AuthLogoutUtils.normalizeChannelId(raw);
+    return resolved && String(resolved).startsWith("UC") ? resolved : "";
+  }
+
+  function forEachShadowRoot(root, visit, depth = 0) {
+    if (!root || depth > 12) return;
+    visit(root, depth);
+    const elements = root.querySelectorAll ? root.querySelectorAll("*") : [];
+    for (const el of elements) {
+      if (el.shadowRoot) {
+        forEachShadowRoot(el.shadowRoot, visit, depth + 1);
+      }
+    }
+  }
+
+  function readChannelIdFromElement(el) {
+    if (!el || isExcludedChannelElement(el)) return "";
+    const attrs = [
+      el.getAttribute?.("channel-id"),
+      el.getAttribute?.("data-channel-id"),
+      el.getAttribute?.("channel_id"),
+      el.channelId,
+      el.externalChannelId,
+    ];
+    for (const raw of attrs) {
+      const resolved = normalizeUc(raw);
+      if (resolved) return resolved;
+    }
+    return "";
+  }
+
+  function readChannelIdFromDomDeep() {
+    let found = "";
+    forEachShadowRoot(document, (root) => {
+      if (found) return;
+      const scopedSelectors = [
+        "ytcp-entity-page-header",
+        "ytcp-video-metadata",
+        "ytcp-analytics-screen",
+        "ytcp-app-header",
+        "ytcp-app",
+      ];
+      for (const selector of scopedSelectors) {
+        const el = root.querySelector?.(selector);
+        const resolved = readChannelIdFromElement(el);
+        if (resolved) {
+          found = resolved;
+          return;
+        }
+      }
+      const nodes = root.querySelectorAll?.(
+        "[channel-id], [data-channel-id], [channel_id]",
+      );
+      if (!nodes) return;
+      for (const el of nodes) {
+        const resolved = readChannelIdFromElement(el);
+        if (resolved) {
+          found = resolved;
+          return;
+        }
+      }
+    });
+    return found;
+  }
+
+  function readChannelIdFromDomForVideoPage() {
+    const fromDeep = readChannelIdFromDomDeep();
+    if (fromDeep) return fromDeep;
+    return "";
+  }
+
+  function readChannelIdFromDomForChannelPage() {
+    const fromDeep = readChannelIdFromDomDeep();
+    if (fromDeep) return fromDeep;
+
+    const selectors = [
+      "ytcp-app[channel-id]",
+      "ytcp-app-header[channel-id]",
+      "ytcp-navigation-drawer [channel-id]",
+      "ytcp-app-header [channel-id]",
+      "#channel-id",
+    ];
+    for (const selector of selectors) {
+      const el = document.querySelector(selector);
+      const resolved = readChannelIdFromElement(el);
+      if (resolved) return resolved;
+    }
+    return "";
+  }
+
+  function subtreeHasVideoId(node, videoId, depth, seen) {
+    if (!node || !videoId || depth > 12) return false;
+    if (typeof node !== "object") return false;
+    if (seen.has(node)) return false;
+    seen.add(node);
+
+    const nodeVideoId = node.videoId || node.externalVideoId || node.entityId;
+    if (nodeVideoId === videoId) return true;
+
+    const values = Array.isArray(node) ? node : Object.values(node);
+    for (const child of values) {
+      if (subtreeHasVideoId(child, videoId, depth + 1, seen)) return true;
+    }
+    return false;
+  }
+
+  function walkJsonForChannel(node, depth, videoId, seen, nearVideo) {
+    if (!node || depth > 14) return "";
+    if (typeof node !== "object") return "";
+    if (seen.has(node)) return "";
+    seen.add(node);
+
+    const nodeVideoId = node.videoId || node.externalVideoId || node.entityId;
+    const inVideoContext =
+      nearVideo || !videoId || nodeVideoId === videoId;
+
+    if (inVideoContext) {
+      for (const key of [
+        "channelId",
+        "externalChannelId",
+        "externalId",
+        "browseId",
+        "ucid",
+      ]) {
+        const resolved = normalizeUc(node[key]);
+        if (resolved) return resolved;
+      }
+    }
+
+    const values = Array.isArray(node) ? node : Object.values(node);
+    for (const child of values) {
+      if (!child || typeof child !== "object") continue;
+      const childNearVideo =
+        inVideoContext || (videoId && subtreeHasVideoId(child, videoId, 0, new Set()));
+      const found = walkJsonForChannel(
+        child,
+        depth + 1,
+        videoId,
+        seen,
+        childNearVideo,
+      );
+      if (found) return found;
+    }
+    return "";
+  }
+
+  function parseJoinRequestText(bodyText) {
+    if (!bodyText || typeof bodyText !== "string") return "";
+    try {
+      const parsed = JSON.parse(bodyText);
+      const videoId = pageVideoId(window.location.href);
+
+      if (videoId || isVideoDetailPage(window.location.href)) {
+        const fromVideoJoin = extractChannelFromVideoJoinRequest(parsed, videoId);
+        if (fromVideoJoin) return fromVideoJoin;
+      }
+
+      const fromWalk = walkJsonForChannel(parsed, 0, videoId, new Set(), false);
+      if (fromWalk) return fromWalk;
+
+      const connectors = parsed.connectors || [];
+      if (connectors.length === 1) {
+        const only = normalizeUc(
+          connectors[0].channelId || connectors[0].externalChannelId,
+        );
+        if (only) return only;
+      }
+    } catch {
+      return "";
+    }
+    return "";
+  }
+
+  /** join request trên tab video detail — screenConfig / connectors / nodes. */
+  function extractChannelFromVideoJoinRequest(parsed, videoId) {
+    const screens = [
+      parsed.screenConfig,
+      parsed.screenContext,
+      parsed.screen,
+    ].filter(Boolean);
+
+    for (const screen of screens) {
+      const entity =
+        screen.entityId || screen.videoId || screen.externalVideoId;
+      if (videoId && entity && entity !== videoId) continue;
+      const fromScreen = normalizeUc(
+        screen.channelId ||
+          screen.externalChannelId ||
+          screen.selectedChannelId ||
+          screen.injectedChannelId,
+      );
+      if (fromScreen) return fromScreen;
+    }
+
+    if (videoId) {
+      for (const node of parsed.nodes || []) {
+        const blob = JSON.stringify(node);
+        if (!blob.includes(videoId)) continue;
+        const fromNode = normalizeUc(
+          node.channelId ||
+            node.externalChannelId ||
+            node.actor?.channelId ||
+            node.actor?.externalChannelId,
+        );
+        if (fromNode) return fromNode;
+      }
+
+      for (const connector of parsed.connectors || []) {
+        const blob = JSON.stringify(connector);
+        if (!blob.includes(videoId) && connector.entityType !== "VIDEO") {
+          continue;
+        }
+        const fromConnector = normalizeUc(
+          connector.channelId || connector.externalChannelId,
+        );
+        if (fromConnector) return fromConnector;
+      }
+    }
+
+    if (videoId && (parsed.entityId === videoId || parsed.videoId === videoId)) {
+      return normalizeUc(parsed.channelId || parsed.externalChannelId);
+    }
+
+    return "";
+  }
+
+  async function readFetchJoinRequestBody(args) {
+    const init = args[1] || {};
+    if (typeof init.body === "string") return init.body;
+
+    const req = args[0];
+    if (req instanceof Request && req.body) {
+      try {
+        return await req.clone().text();
+      } catch {
+        return "";
+      }
+    }
+    return "";
+  }
+
+  function extractChannelIdFromRequestBody(body) {
+    if (!body) return "";
+    if (typeof body === "string") {
+      return parseJoinRequestText(body);
+    }
+    if (body instanceof URLSearchParams) {
+      return normalizeUc(body.get("channelId") || body.get("channel_id"));
+    }
+    if (typeof body === "object") {
+      return walkJsonForChannel(body, 0, pageVideoId(window.location.href), new Set(), false);
+    }
+    return "";
+  }
+
+  function readChannelIdFromYtDataForVideo(videoId) {
+    if (!videoId) return "";
+    const roots = [window.ytInitialData, window.ytcfg?.data_].filter(Boolean);
+    const seen = new Set();
+
+    function nodeHasVideoId(node) {
+      if (!node || typeof node !== "object") return false;
+      if (node.videoId === videoId || node.externalVideoId === videoId) {
+        return true;
+      }
+      return Object.values(node).some(
+        (child) =>
+          typeof child === "object" &&
+          child &&
+          (child.videoId === videoId || child.externalVideoId === videoId),
+      );
+    }
+
+    function walk(node, depth, nearVideo) {
+      if (!node || depth > 16 || seen.has(node)) return "";
+      if (typeof node !== "object") return "";
+      seen.add(node);
+
+      const inVideoContext = nearVideo || nodeHasVideoId(node);
+      if (inVideoContext) {
+        for (const key of ["channelId", "externalId", "browseId", "ucid"]) {
+          const resolved = normalizeUc(node[key]);
+          if (resolved) return resolved;
+        }
+      }
+
+      const values = Array.isArray(node) ? node : Object.values(node);
+      for (const child of values) {
+        const found = walk(child, depth + 1, inVideoContext);
+        if (found) return found;
+      }
+      return "";
+    }
+
+    for (const root of roots) {
+      const found = walk(root, 0, false);
+      if (found) return found;
+    }
+    return "";
+  }
+
+  function readChannelIdFromYtDataForChannelPage() {
+    const roots = [window.ytInitialData].filter(Boolean);
+    const seen = new Set();
+
+    function walk(node, depth) {
+      if (!node || depth > 10 || seen.has(node)) return "";
+      if (typeof node !== "object") return "";
+      seen.add(node);
+
+      for (const key of ["channelId", "externalId", "browseId", "ucid"]) {
+        const resolved = normalizeUc(node[key]);
+        if (resolved) return resolved;
+      }
+
+      const values = Array.isArray(node) ? node : Object.values(node);
+      for (const child of values) {
+        const found = walk(child, depth + 1);
+        if (found) return found;
+      }
+      return "";
+    }
+
+    for (const root of roots) {
+      const found = walk(root, 0);
+      if (found) return found;
+    }
+    return "";
+  }
+
+  function readChannelIdFromYtCfg() {
+    const data = window.ytcfg?.data_;
+    if (!data) return "";
+    const candidates = [
+      data.DELEGATED_CHANNEL_ID,
+      data.CLIENT_CANONICAL_CHANNEL_ID,
+    ];
+    for (const raw of candidates) {
+      const resolved = normalizeUc(raw);
+      if (resolved) return resolved;
+    }
+    return "";
+  }
+
+  function rememberJoinRequestChannel(body) {
+    if (typeof body === "string" && body) {
+      cachedJoinRequestBody = body;
+    }
+    // Tab video detail: UC chỉ lấy từ response join (TOP_VIDEO_META), không parse request.
+    if (isVideoDetailPage(window.location.href)) {
+      return;
+    }
+    const fromRequest = extractChannelIdFromRequestBody(body);
+    if (!fromRequest) return;
+    cachedJoinRequestChannelId = fromRequest;
+    cachedChannelInfo = null;
+  }
+
+  function extractChannelFromDelegationContext(encoded) {
+    if (!encoded) return "";
+    try {
+      const decoded = atob(String(encoded));
+      const match = decoded.match(/UC[A-Za-z0-9_-]{10,28}/);
+      if (match) return normalizeUc(match[0]);
+    } catch {
+      /* ignore */
+    }
+    return "";
+  }
+
+  /** UC từ response join — TOP_VIDEO_META / RECENT_VIDEOS (chính xác nhất cho tab video). */
+  function extractChannelIdFromJoinResponse(data, videoId) {
+    if (!data?.results) return "";
+
+    const metaKeys = [
+      {
+        key: "0__TOP_VIDEO_META",
+        getVideos: (value) => value?.getCreatorVideos?.videos,
+      },
+      {
+        key: "0__RECENT_VIDEOS",
+        getVideos: (value) => value?.listCreatorVideos?.videos,
+      },
+    ];
+
+    for (const { key, getVideos } of metaKeys) {
+      const result = data.results.find((r) => r.key === key);
+      if (!result) continue;
+      const videos = getVideos(result.value) || [];
+      for (const video of videos) {
+        if (videoId && video.videoId !== videoId) continue;
+        const id = normalizeUc(video.channelId);
+        if (id) return id;
+      }
+      if (videoId && videos.length === 1) {
+        const id = normalizeUc(videos[0].channelId);
+        if (id) return id;
+      }
+    }
+
+    const tracking =
+      data.responseContext?.serviceTrackingParams ||
+      data.responseContext?.trackingParams ||
+      [];
+    for (const svc of tracking) {
+      for (const param of svc.params || []) {
+        if (param.key === "serializedDelegationContext") {
+          const id = extractChannelFromDelegationContext(param.value);
+          if (id) return id;
+        }
+      }
+    }
+
+    return "";
+  }
+
+  function readChannelMetaFromJoinResponse(data, videoId) {
+    if (!data?.results) return null;
+    for (const key of ["0__TOP_VIDEO_META", "0__RECENT_VIDEOS"]) {
+      const result = data.results.find((r) => r.key === key);
+      if (!result) continue;
+      const videos =
+        result.value?.getCreatorVideos?.videos ||
+        result.value?.listCreatorVideos?.videos ||
+        [];
+      for (const video of videos) {
+        if (videoId && video.videoId !== videoId) continue;
+        const channelId = normalizeUc(video.channelId);
+        if (!channelId) continue;
+        // Không dùng video.title làm tên kênh — đó là tên video
+        const channelName = readChannelNameFromDom(channelId) || "";
+        return { channelId, channelName };
+      }
+    }
+    return null;
+  }
+
+  function applyJoinResponseChannel(data) {
+    const pageVid = pageVideoId(window.location.href);
+    const meta = readChannelMetaFromJoinResponse(data, pageVid);
+    const fromJoin =
+      meta?.channelId || extractChannelIdFromJoinResponse(data, pageVid);
+    if (!fromJoin) return null;
+
+    // Trang video: #entity-name chứa tên video, không phải tên kênh
+    // → ưu tiên đọc từ Shadow DOM (navigation drawer), fallback để trống
+    const channelName = pageVid
+      ? (readChannelNameFromShadowDom(fromJoin) || "")
+      : resolveChannelName(fromJoin);
+
+    const channelInfo = {
+      channelId: fromJoin,
+      channelName,
+    };
+    cachedChannelInfo = channelInfo;
+    cachedChannelHref = window.location.href;
+    cachedJoinRequestChannelId = fromJoin;
+    sendChannelActive(channelInfo);
+    return channelInfo;
+  }
+
+  function channelIdFromJoinResponse(data, videoId) {
+    if (!data) return "";
+    return extractChannelIdFromJoinResponse(data, videoId);
+  }
+
+  function extractChannelIdFromPayload(data, videoId) {
+    if (videoId) {
+      const fromRoot = walkJsonForChannel(data, 0, videoId, new Set(), false);
+      if (fromRoot) return fromRoot;
+
+      const results = data?.results || [];
+      for (const result of results) {
+        const blob = JSON.stringify(result.value || {});
+        if (!blob.includes(videoId)) continue;
+        const seen = new Set();
+
+        function walk(node, depth) {
+          if (!node || depth > 10 || seen.has(node)) return "";
+          if (typeof node !== "object") return "";
+          seen.add(node);
+          for (const key of ["channelId", "externalId", "browseId", "ucid"]) {
+            const resolved = normalizeUc(node[key]);
+            if (resolved) return resolved;
+          }
+          const values = Array.isArray(node) ? node : Object.values(node);
+          for (const child of values) {
+            const found = walk(child, depth + 1);
+            if (found) return found;
+          }
+          return "";
+        }
+
+        const fromResult = walk(result.value, 0);
+        if (fromResult) return fromResult;
+      }
+
+      const fromVideoScope = readChannelIdFromYtDataForVideo(videoId);
+      if (fromVideoScope) return fromVideoScope;
+    }
+
+    const seen = new Set();
+    function walk(node, depth) {
+      if (!node || depth > 8 || seen.has(node)) return "";
+      if (typeof node !== "object") return "";
+      seen.add(node);
+      for (const key of ["channelId", "externalId", "browseId", "ucid"]) {
+        const resolved = normalizeUc(node[key]);
+        if (resolved) return resolved;
+      }
+      const values = Array.isArray(node) ? node : Object.values(node);
+      for (const child of values) {
+        const found = walk(child, depth + 1);
+        if (found) return found;
+      }
+      return "";
+    }
+    return walk(data, 0);
+  }
+
+  function resolveChannelIdForPage(href, payload) {
+    const videoId = pageVideoId(href);
+
+    if (videoId || isVideoDetailPage(href)) {
+      if (payload) {
+        const fromJoin = extractChannelIdFromJoinResponse(payload, videoId);
+        if (fromJoin) return fromJoin;
+      }
+      if (
+        cachedJoinRequestChannelId &&
+        cachedChannelInfo?.channelId === cachedJoinRequestChannelId
+      ) {
+        return cachedJoinRequestChannelId;
+      }
+      return AuthLogoutUtils.resolveChannelIdFromStudioUrl(href) || "unknown";
+    }
+
+    return (
+      AuthLogoutUtils.resolveChannelIdFromStudioUrl(href) ||
+      readChannelIdFromDomForChannelPage() ||
+      readChannelIdFromYtCfg() ||
+      normalizeUc(window.ytcfg?.data_?.CHANNEL_ID) ||
+      readChannelIdFromYtDataForChannelPage() ||
+      (payload ? extractChannelIdFromPayload(payload, null) : "") ||
+      "unknown"
+    );
+  }
 
   function normalizeResolvedName(name, channelId) {
     const text = String(name || "").trim();
@@ -121,7 +686,50 @@
     return "";
   }
 
+  /**
+   * Tìm tên kênh trong Shadow DOM của ytcp-navigation-drawer / ytcp-channel-picker.
+   * Studio render các element này bằng Shadow DOM nên querySelector thường không vào được.
+   */
+  function readChannelNameFromShadowDom(channelId) {
+    const TITLE_SELECTORS = ["#channel-title", ".channel-title", "[id='channel-title']"];
+    const CONTAINER_TAGS = ["ytcp-navigation-drawer", "ytcp-channel-picker", "ytcp-account-item"];
+    let found = "";
+
+    forEachShadowRoot(document, (root) => {
+      if (found) return;
+      // Ưu tiên tìm trong container tag của navigation drawer
+      for (const tag of CONTAINER_TAGS) {
+        const containers = root.querySelectorAll ? root.querySelectorAll(tag) : [];
+        for (const container of containers) {
+          for (const sel of TITLE_SELECTORS) {
+            const el = container.querySelector?.(sel);
+            const text = el?.textContent?.trim();
+            if (text) {
+              const candidate = normalizeResolvedName(text, channelId);
+              if (candidate) { found = candidate; return; }
+            }
+          }
+        }
+      }
+      // Fallback: bất kỳ #channel-title nào trong shadow root
+      for (const sel of TITLE_SELECTORS) {
+        const el = root.querySelector?.(sel);
+        const text = el?.textContent?.trim();
+        if (text) {
+          const candidate = normalizeResolvedName(text, channelId);
+          if (candidate) { found = candidate; return; }
+        }
+      }
+    });
+
+    return found;
+  }
+
   function readChannelNameFromDom(channelId) {
+    // Shadow DOM trước (navigation drawer dùng shadow DOM)
+    const fromShadow = readChannelNameFromShadowDom(channelId);
+    if (fromShadow) return fromShadow;
+
     const fromSelectors = readTextFromSelectors([
       "ytcp-navigation-drawer #channel-title",
       "ytcp-channel-picker #channel-title",
@@ -240,18 +848,30 @@
     );
   }
 
-  function getChannelInfo() {
+  function getChannelInfo(payload) {
     const href = window.location.href;
+    const videoId = pageVideoId(href);
+    const resolvedId = resolveChannelIdForPage(href, payload);
+
     if (
       cachedChannelInfo &&
       cachedChannelHref === href &&
-      cachedChannelInfo.channelName
+      cachedChannelInfo.channelId !== "unknown" &&
+      resolvedId === cachedChannelInfo.channelId
     ) {
       return cachedChannelInfo;
     }
 
-    const channelId =
-      AuthLogoutUtils.extractChannelIdFromStudioUrl(href) || "unknown";
+    if (
+      videoId &&
+      resolvedId !== "unknown" &&
+      cachedChannelInfo?.channelId &&
+      cachedChannelInfo.channelId !== resolvedId
+    ) {
+      cachedChannelInfo = null;
+    }
+
+    const channelId = resolvedId;
     const channelName =
       channelId === "unknown" ? "" : resolveChannelName(channelId);
 
@@ -324,18 +944,21 @@
   }
 
   function handleIntercept(targetUrl, data) {
-    const channelInfo = getChannelInfo();
-
     if (targetUrl.includes(JOIN_URL)) {
-      if (
-        !window.location.href.includes("/analytics/") ||
-        !window.location.href.includes("explore")
-      ) {
+      if (!AuthLogoutUtils.isStudioAnalyticsCaptureUrl(window.location.href)) {
         return;
+      }
+
+      const channelInfo =
+        applyJoinResponseChannel(data) || getChannelInfo(data);
+
+      if (channelInfo.channelId !== "unknown") {
+        startHeartbeat(channelInfo);
       }
 
       const videosSummary = extractVideosSummary(data);
       if (videosSummary.length === 0) return;
+      if (channelInfo.channelId === "unknown") return;
 
       window.postMessage(
         {
@@ -348,6 +971,8 @@
       );
       return;
     }
+
+    const channelInfo = getChannelInfo(data);
 
     if (targetUrl.includes(ATT_URL)) {
       sendChannelActive(channelInfo);
@@ -363,8 +988,14 @@
 
   const originalFetch = window.fetch;
   window.fetch = async (...args) => {
-    const response = await originalFetch(...args);
     const url = typeof args[0] === "string" ? args[0] : args[0]?.url;
+
+    if (url?.includes(JOIN_URL)) {
+      const bodyText = await readFetchJoinRequestBody(args);
+      rememberJoinRequestChannel(bodyText || args[1]?.body);
+    }
+
+    const response = await originalFetch(...args);
 
     if (
       url &&
@@ -399,7 +1030,11 @@
   };
 
   const originalXHRSend = XMLHttpRequest.prototype.send;
-  XMLHttpRequest.prototype.send = function () {
+  XMLHttpRequest.prototype.send = function (body) {
+    if (this._url?.includes(JOIN_URL)) {
+      rememberJoinRequestChannel(body);
+    }
+
     this.addEventListener("load", function () {
       const matchedTarget = matchTargetUrl(this._url);
       if (!matchedTarget) return;
@@ -429,40 +1064,62 @@
 
   let heartbeatInterval = null;
 
-  function startHeartbeat() {
+  function startHeartbeat(initialInfo) {
     if (heartbeatInterval) clearInterval(heartbeatInterval);
-    const info = getChannelInfo();
+    const info = initialInfo || getChannelInfo();
+    if (!info.channelId || info.channelId === "unknown") return;
     sendChannelActive(info);
     sendHeartbeatTrigger(info);
     heartbeatInterval = setInterval(() => {
       const currentInfo = getChannelInfo();
+      if (currentInfo.channelId === "unknown") return;
       sendChannelActive(currentInfo);
       sendHeartbeatTrigger(currentInfo);
     }, HEARTBEAT_MS);
   }
 
   function detectAndRegisterChannel() {
+    if (isVideoDetailPage(window.location.href)) {
+      return;
+    }
+
     let attempts = 0;
     let heartbeatStarted = false;
-    const interval = setInterval(() => {
+
+    function tryRegister() {
       attempts++;
       cachedChannelInfo = null;
       const info = getChannelInfo();
-      if (info.channelId === "unknown") return;
-
-      if (info.channelName && !heartbeatStarted) {
+      if (info.channelId === "unknown") {
+        return false;
+      }
+      if (!heartbeatStarted) {
         heartbeatStarted = true;
-        clearInterval(interval);
         startHeartbeat();
+      }
+      return true;
+    }
+
+    const interval = setInterval(() => {
+      if (tryRegister()) {
+        clearInterval(interval);
         return;
       }
-
-      if (!heartbeatStarted && attempts > 60) {
-        heartbeatStarted = true;
-        clearInterval(interval);
-        startHeartbeat();
-      }
+      if (attempts > 120) clearInterval(interval);
     }, 500);
+
+    const observer = new MutationObserver(() => {
+      if (tryRegister()) observer.disconnect();
+    });
+    if (document.documentElement) {
+      observer.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["channel-id", "data-channel-id"],
+      });
+    }
+    setTimeout(() => observer.disconnect(), 120000);
   }
 
   function reportTabClosing() {

@@ -11,17 +11,48 @@ importScripts(
 const AUTH_LOGOUT_DEDUP_MS = 5 * 60 * 1000;
 const recentAuthLogoutAt = new Map();
 
-const STUDIO_CHANNEL_URL = "*://studio.youtube.com/channel/*";
+const STUDIO_TAB_URL_PATTERNS = ["*://studio.youtube.com/*"];
+const CHANNEL_RECENT_ACTIVE_MS = 600000;
 
 async function getOpenStudioChannelIds() {
-  const tabs = await chrome.tabs.query({ url: STUDIO_CHANNEL_URL });
+  const tabLists = await Promise.all(
+    STUDIO_TAB_URL_PATTERNS.map((url) => chrome.tabs.query({ url })),
+  );
+  const allTabs = tabLists.flat();
   const ids = new Set();
-  for (const tab of tabs) {
+  let hasVideoDetailTab = false;
+
+  for (const tab of allTabs) {
     const url = tab.url || "";
     if (!AuthLogoutUtils.isStudioRealtimeAnalyticsUrl(url)) continue;
-    const channelId = AuthLogoutUtils.extractChannelIdFromStudioUrl(url);
+    if (AuthLogoutUtils.isVideoDetailAnalyticsUrl(url)) {
+      hasVideoDetailTab = true;
+    }
+    const channelId =
+      AuthLogoutUtils.resolveChannelIdFromStudioUrl(url) ||
+      StudioTabRegistry.studioTabById.get(tab.id)?.channelId;
     if (channelId) ids.add(channelId);
   }
+
+  for (const registeredId of StudioTabRegistry.getRegisteredChannelIds()) {
+    ids.add(registeredId);
+  }
+
+  // Tab video detail: URL không có UC — tin registry hoặc kênh vừa active trong storage
+  if (hasVideoDetailTab && ids.size === 0) {
+    const stored = await chrome.storage.local.get({ channels: {} });
+    for (const [id, ch] of Object.entries(stored.channels || {})) {
+      if (!id.startsWith("UC")) continue;
+      const lastActive = ch.lastActive ? new Date(ch.lastActive) : null;
+      if (
+        lastActive &&
+        Date.now() - lastActive.getTime() < CHANNEL_RECENT_ACTIVE_MS
+      ) {
+        ids.add(id);
+      }
+    }
+  }
+
   return [...ids];
 }
 
@@ -47,16 +78,19 @@ async function markChannelTabClosed(channelId, at) {
  * Không phải tab overview kênh → không đánh dấu kênh offline khi đóng.
  */
 function isVideoDetailAnalyticsUrl(url) {
-  if (!url || !String(url).includes("studio.youtube.com/channel/")) {
+  if (!url || !String(url).includes("studio.youtube.com")) {
     return false;
   }
   try {
     const u = new URL(url);
     const path = u.pathname || "";
-    if (!path.includes("/analytics/") || !path.includes("/explore")) {
-      return false;
-    }
-    return u.searchParams.get("entity_type") === "VIDEO";
+    if (/^\/video\/[^/]+\/analytics\//i.test(path)) return true;
+    if (!path.includes("/analytics/")) return false;
+    if (u.searchParams.get("entity_type") === "VIDEO") return true;
+    if (/\/video\/[^/]+/i.test(path)) return true;
+    const entityId = u.searchParams.get("entity_id");
+    if (entityId && !AuthLogoutUtils.normalizeChannelId(entityId)) return true;
+    return false;
   } catch {
     return false;
   }
@@ -78,12 +112,9 @@ async function handleStudioTabClosed(studioInfo, options = {}) {
       await new Promise((resolve) => setTimeout(resolve, options.delayMs));
     }
 
-    const stored = await chrome.storage.local.get({ channels: {} });
+    const stored = await chrome.storage.local.get({ channels: {}, realtimeTasks: [] });
     const channels = stored.channels || {};
-    const channelName =
-      studioInfo?.channelName ||
-      channels[channelId]?.channelName ||
-      channelId;
+    const realtimeTasksVideo = stored.realtimeTasks || [];
 
     let videoId = "";
     try {
@@ -93,6 +124,14 @@ async function handleStudioTabClosed(studioInfo, options = {}) {
       /* ignore */
     }
 
+    // Tên kênh: ưu tiên task.channel_name (chính xác) → storage → fallback UC ID
+    // Không dùng studioInfo.channelName vì có thể là tên video
+    const taskForChannel = realtimeTasksVideo.find((t) => t.channel_id === channelId);
+    const channelName =
+      taskForChannel?.channel_name ||
+      channels[channelId]?.channelName ||
+      channelId;
+
     const history = channels[channelId]?.history || [];
     const videosSummary = history[0]?.videosSummary || [];
     const videoEntry = videoId
@@ -100,9 +139,19 @@ async function handleStudioTabClosed(studioInfo, options = {}) {
       : null;
     const videoTitle = videoEntry?.title || "";
 
+    // Chỉ notify nếu video này có đơn cụ thể
+    function videoHasTask() {
+      if (!videoId) return false;
+      return realtimeTasksVideo.some(
+        (t) =>
+          t.channel_id === channelId &&
+          (t.videos || []).some((v) => v.video_id === videoId),
+      );
+    }
+
     const openIds = await getOpenStudioChannelIds();
     if (openIds.includes(channelId)) {
-      // Kênh vẫn còn tab khác đang theo dõi — log + notify riêng
+      // Kênh vẫn còn tab khác đang theo dõi — log + notify riêng (nếu video có đơn)
       await StudioTabRegistry.writeExtensionDebugLog({
         kind: "video_detail_tab_closed",
         channelId,
@@ -115,16 +164,13 @@ async function handleStudioTabClosed(studioInfo, options = {}) {
       console.warn(
         `[YT Background] Tab chi tiết video đóng — ${channelName} (${channelId}), videoId=${videoId}; kênh vẫn còn tab khác`,
       );
-      await notifyVideoDetailTabClosed({
-        channelId,
-        channelName,
-        videoId,
-        videoTitle,
-      });
+      if (videoHasTask()) {
+        await notifyVideoDetailTabClosed({ channelId, channelName, videoId, videoTitle });
+      }
       return;
     }
 
-    // Không còn tab nào cho kênh này — log + notify rồi fall-through đánh dấu offline
+    // Không còn tab nào cho kênh này — log + notify (nếu video có đơn) rồi fall-through
     await StudioTabRegistry.writeExtensionDebugLog({
       kind: "video_detail_tab_closed",
       channelId,
@@ -137,12 +183,9 @@ async function handleStudioTabClosed(studioInfo, options = {}) {
     console.warn(
       `[YT Background] Tab chi tiết video đóng (tab cuối) — ${channelName} (${channelId}), videoId=${videoId}; đánh dấu kênh offline`,
     );
-    await notifyVideoDetailTabClosed({
-      channelId,
-      channelName,
-      videoId,
-      videoTitle,
-    });
+    if (videoHasTask()) {
+      await notifyVideoDetailTabClosed({ channelId, channelName, videoId, videoTitle });
+    }
     // fall-through → xử lý offline bên dưới
   }
 
@@ -237,8 +280,6 @@ async function maybeSubmitChannelHeartbeat(reason = "alarm") {
   await submitChannelHeartbeat(reason);
 }
 
-const CHANNEL_RECENT_ACTIVE_MS = 600000;
-
 const SYNC_REASON = {
   NO_API_CONFIG: "no_api_config",
   NO_TASKS: "no_tasks",
@@ -308,15 +349,27 @@ async function ensureApiBaseFingerprintSync() {
 
 async function getActiveChannelIds(channels) {
   const openSet = new Set(await getOpenStudioChannelIds());
+  const registeredSet = new Set(StudioTabRegistry.getRegisteredChannelIds());
+
   return Object.keys(channels).filter((id) => {
-    if (!openSet.has(id)) return false;
+    if (!id.startsWith("UC")) return false;
     const channel = channels[id];
     const lastActiveTime = channel.lastActive
       ? new Date(channel.lastActive)
       : null;
-    return lastActiveTime
-      ? Date.now() - lastActiveTime < CHANNEL_RECENT_ACTIVE_MS
-      : false;
+    if (
+      !lastActiveTime ||
+      Date.now() - lastActiveTime.getTime() >= CHANNEL_RECENT_ACTIVE_MS
+    ) {
+      return false;
+    }
+    // Tab đã đóng (studioTabClosedAt mới hơn lastActive) → không active
+    const tabClosedAt = channel.studioTabClosedAt
+      ? new Date(channel.studioTabClosedAt)
+      : null;
+    if (tabClosedAt && tabClosedAt >= lastActiveTime) return false;
+
+    return openSet.has(id) || registeredSet.has(id);
   });
 }
 
@@ -527,7 +580,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 
   if (
     url &&
-    url.includes("studio.youtube.com/channel/") &&
+    url.includes("studio.youtube.com/") &&
     !AuthLogoutUtils.isStudioRealtimeAnalyticsUrl(url) &&
     StudioTabRegistry.studioTabById.has(tabId)
   ) {
@@ -537,7 +590,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 
   if (
     url &&
-    !url.includes("studio.youtube.com/channel/") &&
+    !url.includes("studio.youtube.com/") &&
     StudioTabRegistry.studioTabById.has(tabId)
   ) {
     StudioTabRegistry.forgetStudioTab(tabId).catch(() => {});
@@ -624,6 +677,101 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
 
+  if (message.type === "STUDIO_CHANNEL_REGISTERED") {
+    const channelId = AuthLogoutUtils.normalizeChannelId(message.channelId);
+    let tabId = sender.tab?.id;
+
+    (async () => {
+      if (!tabId && channelId) {
+        const tabs = await chrome.tabs.query({ url: "*://studio.youtube.com/*" });
+        const byUrl = tabs.find(
+          (t) => message.url && (t.url || "") === message.url,
+        );
+        const videoTab = tabs.find((t) =>
+          AuthLogoutUtils.isVideoDetailAnalyticsUrl(t.url || ""),
+        );
+        tabId = byUrl?.id || videoTab?.id;
+      }
+      if (tabId && channelId) {
+        StudioTabRegistry.registerStudioTabChannel(
+          tabId,
+          channelId,
+          message.url || sender.tab?.url || "",
+        );
+      }
+      if (channelId) {
+        // Debounce 2s — content script có thể gửi STUDIO_CHANNEL_REGISTERED nhiều lần
+        scheduleFetchRealtimeTasks(2000);
+      }
+    })()
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === "GET_OPEN_STUDIO_CHANNEL_IDS") {
+    getOpenStudioChannelIds()
+      .then((ids) => sendResponse({ ok: true, channelIds: ids }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === "GET_STUDIO_TAB_ENTRIES") {
+    (async () => {
+      const tabLists = await Promise.all(
+        STUDIO_TAB_URL_PATTERNS.map((p) => chrome.tabs.query({ url: p })),
+      );
+      const allTabs = tabLists.flat();
+      const stored = await chrome.storage.local.get({ channels: {} });
+      const channels = stored.channels || {};
+      const entries = [];
+      for (const tab of allTabs) {
+        const url = tab.url || "";
+        if (!AuthLogoutUtils.isStudioRealtimeAnalyticsUrl(url)) continue;
+        const isVideo = AuthLogoutUtils.isVideoDetailAnalyticsUrl(url);
+        const videoId = isVideo
+          ? (AuthLogoutUtils.extractVideoIdFromStudioUrl(url) || "")
+          : "";
+
+        // Lấy channelId: URL → registry memory → session storage → storage channels
+        let channelId =
+          AuthLogoutUtils.resolveChannelIdFromStudioUrl(url) ||
+          StudioTabRegistry.studioTabById.get(tab.id)?.channelId || "";
+
+        if (!channelId) {
+          // Session storage fallback (service worker restart)
+          const info = await StudioTabRegistry.getStudioTabInfo(tab.id);
+          channelId = info?.channelId || "";
+        }
+
+        if (!channelId && isVideo) {
+          // Cuối cùng: tìm kênh nào gần nhất có history chứa videoId này
+          for (const [id, ch] of Object.entries(channels)) {
+            if (!id.startsWith("UC")) continue;
+            const videos = ch.history?.[0]?.videosSummary || [];
+            if (!videoId || videos.some((v) => v.videoId === videoId)) {
+              channelId = id;
+              break;
+            }
+          }
+        }
+
+        const ch = channelId ? channels[channelId] : null;
+        entries.push({
+          tabId: tab.id,
+          channelId,
+          channelName: ch?.channelName || "",
+          url,
+          isVideo,
+          videoId,
+          lastActive: ch?.lastActive || null,
+        });
+      }
+      sendResponse({ ok: true, entries });
+    })().catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
   if (message.type === "FETCH_REALTIME_TASKS_NOW") {
     fetchRealtimeTasks()
       .then(() => sendResponse({ ok: true }))
@@ -676,8 +824,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 });
 
 function reloadOpenStudioTabs(reason) {
-  chrome.tabs.query({ url: STUDIO_CHANNEL_URL }, (tabs) => {
-    const list = tabs || [];
+  Promise.all(
+    STUDIO_TAB_URL_PATTERNS.map((url) =>
+      chrome.tabs.query({ url }).then((tabs) => tabs || []),
+    ),
+  ).then((tabLists) => {
+    const list = tabLists.flat();
     if (list.length === 0) return;
     console.warn(
       `[YT Background] Reload ${list.length} tab Studio sau ${reason} extension`,
@@ -800,18 +952,30 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 let fetchTasksDebounceTimer = null;
+let fetchTasksScheduledAt = Infinity;
+
+/**
+ * Debounce fetchRealtimeTasks.
+ * Chỉ rút ngắn delay (nếu timer đang chờ lâu hơn), không kéo dài.
+ */
+function scheduleFetchRealtimeTasks(delayMs = 8000) {
+  const targetTime = Date.now() + delayMs;
+  // Không overwrite nếu timer hiện tại sẽ fire sớm hơn
+  if (fetchTasksDebounceTimer && targetTime >= fetchTasksScheduledAt) return;
+  if (fetchTasksDebounceTimer) clearTimeout(fetchTasksDebounceTimer);
+  fetchTasksScheduledAt = targetTime;
+  fetchTasksDebounceTimer = setTimeout(() => {
+    fetchTasksDebounceTimer = null;
+    fetchTasksScheduledAt = Infinity;
+    fetchRealtimeTasks().catch((err) =>
+      console.error("[YT Background] fetchRealtimeTasks debounced:", err),
+    );
+  }, delayMs);
+}
+
 chrome.storage.onChanged.addListener((changes, namespace) => {
   if (namespace === "local" && changes.channels) {
-    if (fetchTasksDebounceTimer) clearTimeout(fetchTasksDebounceTimer);
-    fetchTasksDebounceTimer = setTimeout(() => {
-      fetchTasksDebounceTimer = null;
-      fetchRealtimeTasks().catch((err) =>
-        console.error(
-          "[YT Background] fetchRealtimeTasks on channels change:",
-          err,
-        ),
-      );
-    }, 8000);
+    scheduleFetchRealtimeTasks(8000);
   }
 });
 
@@ -1009,10 +1173,15 @@ async function fetchRealtimeTasks() {
     channelIds = await getActiveChannelIds(channels);
 
     if (channelIds.length === 0) {
+      await chrome.storage.local.set({
+        realtimeTasks: [],
+        lastTaskFetch: new Date().toISOString(),
+      });
       await writeSyncStatus(
         SYNC_REASON.NO_ACTIVE_CHANNELS,
-        "Cần tab Studio explore + analytics trong 10 phút",
+        "Cần tab Studio analytics trong 10 phút",
       );
+      return;
     }
 
     const failureCtx = buildApiAFailureContext(
@@ -1041,9 +1210,6 @@ async function fetchRealtimeTasks() {
     const { json, raw } = await parseApiJsonResponse(response);
 
     if (!json || !response.ok || json.error_code !== 0 || !json.data) {
-      if (channelIds.length === 0) {
-        await chrome.storage.local.set({ realtimeTasks: [] });
-      }
       await recordApiCallResult(API_LABEL_A, failureCtx, {
         ok: false,
         response,
@@ -1060,17 +1226,38 @@ async function fetchRealtimeTasks() {
       raw,
     });
 
-    if (channelIds.length === 0) {
-      await chrome.storage.local.set({ realtimeTasks: [] });
-      return;
+    const tasks = json.data.channels || [];
+    const activeSet = new Set(channelIds);
+    const filteredTasks = tasks.filter((task) => {
+      const id =
+        AuthLogoutUtils.normalizeChannelId(task.channel_id) || task.channel_id;
+      return id && activeSet.has(id);
+    });
+
+    let channelsUpdated = false;
+    for (const task of filteredTasks) {
+      const id =
+        AuthLogoutUtils.normalizeChannelId(task.channel_id) || task.channel_id;
+      if (!id || !String(id).startsWith("UC")) continue;
+      if (channels[id]) {
+        const name = task.channel_name || task.name || "";
+        if (name && name !== id && channels[id].channelName !== name) {
+          channels[id].channelName = name;
+          channelsUpdated = true;
+        }
+      }
     }
 
-    const tasks = json.data.channels || [];
-    await chrome.storage.local.set({
-      realtimeTasks: tasks,
+    const storagePayload = {
+      realtimeTasks: filteredTasks,
       lastTaskFetch: new Date().toISOString(),
-    });
-    if (tasks.length === 0) {
+    };
+    if (channelsUpdated) {
+      storagePayload.channels = channels;
+    }
+    await chrome.storage.local.set(storagePayload);
+
+    if (filteredTasks.length === 0) {
       await writeSyncStatus(
         SYNC_REASON.NO_TASKS,
         "API A OK nhưng không có đơn realtime cho kênh đang active",
@@ -1268,11 +1455,15 @@ async function submitChannelHeartbeat(reason = "alarm") {
       return;
     }
 
-    const stored = await chrome.storage.local.get({ channels: {} });
+    const stored = await chrome.storage.local.get({ channels: {}, realtimeTasks: [] });
     const channels = stored.channels || {};
-    const channelIds = await getActiveChannelIds(channels);
+    const realtimeTasks = stored.realtimeTasks || [];
+    const channelsWithTasks = new Set(realtimeTasks.map((t) => t.channel_id).filter(Boolean));
+    const allActiveIds = await getActiveChannelIds(channels);
+    // Chỉ ping kênh đang có đơn — kênh không có task không cần heartbeat
+    const channelIds = allActiveIds.filter((id) => channelsWithTasks.has(id));
     if (channelIds.length === 0) {
-      console.warn("[heartbeat] skipped — no active channels");
+      console.warn("[heartbeat] skipped — no channels with tasks");
       return;
     }
 
@@ -1345,8 +1536,11 @@ async function handleAutoCycle() {
     }
 
     const tabs = await new Promise((resolve) => {
-      chrome.tabs.query({ url: "*://studio.youtube.com/channel/*" }, (res) => {
-        resolve(res || []);
+      chrome.tabs.query({ url: "*://studio.youtube.com/*" }, (res) => {
+        const list = (res || []).filter((tab) =>
+          AuthLogoutUtils.isStudioRealtimeAnalyticsUrl(tab.url || ""),
+        );
+        resolve(list);
       });
     });
 

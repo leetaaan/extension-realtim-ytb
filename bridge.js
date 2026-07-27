@@ -59,7 +59,14 @@ function flushHeartbeatWrite() {
         Date.now() - new Date(existing.lastActive).getTime() <
           HEARTBEAT_STORAGE_DEBOUNCE_MS;
 
-      if (!nameChanged && recentlyActive) return;
+      if (!nameChanged && recentlyActive) {
+        if (existing.studioTabClosedAt) {
+          delete existing.studioTabClosedAt;
+        }
+        existing.lastActive = now;
+        chrome.storage.local.set({ channels });
+        return;
+      }
 
       if (nameChanged) existing.channelName = resolvedName;
       existing.lastActive = now;
@@ -82,10 +89,34 @@ function flushHeartbeatWrite() {
 function scheduleHeartbeatWrite(channelId, channelName) {
   pendingHeartbeat = { channelId, channelName };
   if (heartbeatWriteTimer) clearTimeout(heartbeatWriteTimer);
-  heartbeatWriteTimer = setTimeout(
-    flushHeartbeatWrite,
-    HEARTBEAT_STORAGE_DEBOUNCE_MS,
-  );
+
+  if (!isExtensionContextValid()) return;
+
+  chrome.storage.local.get({ channels: {} }, (result) => {
+    if (chrome.runtime.lastError) return;
+    const isNewChannel = !result.channels?.[channelId];
+    const delay = isNewChannel ? 0 : HEARTBEAT_STORAGE_DEBOUNCE_MS;
+    heartbeatWriteTimer = setTimeout(flushHeartbeatWrite, delay);
+  });
+}
+
+function notifyStudioChannelRegistered(channelId, channelName) {
+  if (!isExtensionContextValid()) return;
+  try {
+    chrome.runtime.sendMessage(
+      {
+        type: "STUDIO_CHANNEL_REGISTERED",
+        channelId,
+        channelName: channelName || "",
+        url: window.location.href,
+      },
+      () => {
+        void chrome.runtime.lastError;
+      },
+    );
+  } catch {
+    /* ignore */
+  }
 }
 
 /**
@@ -222,6 +253,7 @@ function messageListener(event) {
     if (!channelId || channelId === "unknown") return;
 
     try {
+      notifyStudioChannelRegistered(channelId, channelName);
       scheduleHeartbeatWrite(channelId, channelName);
     } catch (err) {
       console.error("[YT Interceptor] Failed to register active channel:", err);
@@ -304,6 +336,7 @@ function messageListener(event) {
     if (channelId === "unknown") return;
 
     try {
+      notifyStudioChannelRegistered(channelId, channelName);
       scheduleAnalyticsWrite(channelId, channelName, videosSummary);
     } catch (err) {
       console.error("[YT Interceptor] Failed to access storage:", err);

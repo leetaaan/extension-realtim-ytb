@@ -99,20 +99,65 @@ document.addEventListener('DOMContentLoaded', () => {
         return date.toLocaleTimeString('vi-VN') + ' ' + date.toLocaleDateString('vi-VN');
     }
 
-    function displayChannelName(channel) {
+    function displayChannelName(channel, realtimeTasks) {
         const id = channel.channelId || '';
-        const name = (channel.channelName || '').trim();
-        if (name && name !== id) return { title: name, subtitle: `ID: ${id}` };
-        return { title: id, subtitle: 'Chưa lấy được tên kênh từ Studio' };
+        const tasks = Array.isArray(realtimeTasks) ? realtimeTasks : [];
+        const task = tasks.find(t => t.channel_id === id);
+
+        // Tên kênh: ưu tiên channel.channelName → task.channel_name
+        let name = (channel.channelName || '').trim();
+        if ((!name || name === id) && task?.channel_name && task.channel_name !== id) {
+            name = task.channel_name;
+        }
+
+        // Tên video: lấy từ history gần nhất
+        const videos = channel.history?.[0]?.videosSummary || [];
+        const videoTitle = videos.length > 0
+            ? (videos[0].title || '').trim()
+            : '';
+
+        const displayName = (name && name !== id) ? name : id;
+        const hasName = name && name !== id;
+
+        return {
+            title: displayName,
+            subtitle: `ID: ${id}`,
+            videoTitle,
+            hasName,
+        };
     }
 
     function channelIdFromStudioUrl(url) {
+        const text = String(url || '');
         if (typeof AuthLogoutUtils !== 'undefined') {
-            if (!AuthLogoutUtils.isStudioRealtimeAnalyticsUrl(url)) return null;
-            return AuthLogoutUtils.extractChannelIdFromStudioUrl(url);
+            if (!AuthLogoutUtils.isStudioRealtimeAnalyticsUrl(text)) return null;
+            return (
+                AuthLogoutUtils.resolveChannelIdFromStudioUrl(text) ||
+                AuthLogoutUtils.extractChannelIdFromStudioUrl(text)
+            );
         }
-        const m = String(url || '').match(/studio\.youtube\.com\/channel\/([^/?#]+)/i);
-        return m ? m[1] : null;
+        const m = text.match(/studio\.youtube\.com\/channel\/([^/?#]+)/i);
+        if (!m) return null;
+        const segment = decodeURIComponent(m[1]);
+        return segment.startsWith('UC') ? segment : null;
+    }
+
+    function channelsForDisplay(storedChannels, openChannelIds, realtimeTasks) {
+        const all = normalizeChannelsMap(storedChannels);
+        const tasksArr = Array.isArray(realtimeTasks) ? realtimeTasks : [];
+        const channelsWithTasks = new Set(tasksArr.map(t => t.channel_id).filter(Boolean));
+
+        const filtered = {};
+        for (const [id, ch] of Object.entries(all)) {
+            if (!id.startsWith('UC')) continue;
+            const isOpen = openChannelIds.has(id);
+            const hasTasks = channelsWithTasks.has(id);
+            // Chỉ hiển thị kênh đang có đơn realtime
+            if (hasTasks) {
+                filtered[id] = ch;
+            }
+        }
+        return filtered;
     }
 
     function normalizeChannelsMap(channels) {
@@ -187,128 +232,138 @@ document.addEventListener('DOMContentLoaded', () => {
         syncInfo.style.color = 'var(--text-muted)';
     }
 
-    function renderContent(channels, lastSubmitTime, lastSubmitStatus, openChannelIds, syncStatus, lastTaskFetch) {
-        const openSet = openChannelIds instanceof Set ? openChannelIds : new Set(openChannelIds || []);
-        // --- 1. Render Channels Tab ---
-        contentList.innerHTML = '';
-        const channelIds = Object.keys(channels);
+    function buildTabCard(entry, channels, realtimeTasks) {
+        const { channelId, isVideo, videoId, lastActive } = entry;
+        const ch = channels[channelId] || {};
+        const tasks = Array.isArray(realtimeTasks) ? realtimeTasks : [];
+        const task = tasks.find(t => t.channel_id === channelId);
+        const hasTasks = Boolean(task);
 
-        if (channelIds.length === 0) {
+        // Tên kênh
+        let channelName = (ch.channelName || '').trim();
+        if ((!channelName || channelName === channelId) && task?.channel_name) {
+            channelName = task.channel_name;
+        }
+        const displayName = (channelName && channelName !== channelId) ? channelName : channelId;
+        const hasName = channelName && channelName !== channelId;
+        const nameStyle = hasName ? '' : 'font-family:monospace; font-size:11px;';
+
+        // Tiêu đề video (cho tab video detail)
+        let videoTitle = '';
+        if (isVideo) {
+            const videos = ch.history?.[0]?.videosSummary || [];
+            const vid = videoId ? videos.find(v => v.videoId === videoId) : videos[0];
+            videoTitle = vid?.title || '';
+        }
+
+        // Badge loại tab
+        const tabBadge = isVideo
+            ? `<span style="font-size:9px; background:rgba(126,207,255,0.15); color:#7ecfff; border-radius:3px; padding:1px 5px;">🎬 Video Detail</span>`
+            : `<span style="font-size:9px; background:rgba(80,200,120,0.15); color:#50c878; border-radius:3px; padding:1px 5px;">📊 Channel Overview</span>`;
+
+        const videoLine = videoTitle
+            ? `<div class="channel-id" style="color:#7ecfff; margin-top:2px;" title="${videoTitle}">🎬 ${videoTitle.length > 44 ? videoTitle.slice(0, 44) + '…' : videoTitle}</div>`
+            : '';
+
+        const activeTime = lastActive ? timeAgo(lastActive) : 'Chưa có';
+        const taskLine = hasTasks
+            ? `<div style="font-size:9px; color:#50c878; margin-top:2px;">✅ ${task.videos?.length || 0} video có đơn</div>`
+            : `<div style="font-size:9px; color:#666; margin-top:2px;">Chưa có đơn</div>`;
+
+        const card = document.createElement('div');
+        card.className = 'channel-card';
+        card.innerHTML = `
+            <div style="min-width:0; flex:1;">
+                <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:2px;">
+                    <div class="channel-name" style="${nameStyle}">${displayName}</div>
+                    ${tabBadge}
+                </div>
+                ${videoLine}
+                ${taskLine}
+                <div class="channel-id">${isVideo && videoId ? `Video ID: ${videoId}` : `ID: ${channelId}`}</div>
+            </div>
+            <div style="text-align:right; flex-shrink:0; margin-left:8px;">
+                <div class="status-badge">
+                    <span class="pulse-dot" style="width:6px; height:6px; box-shadow:0 0 6px var(--accent-green);"></span> Đang hoạt động
+                </div>
+                <div style="font-size:9px; color:var(--text-muted); margin-top:4px;">Cập nhật: ${activeTime}</div>
+            </div>
+        `;
+        return card;
+    }
+
+    function buildClosedChannelCard(id, ch, realtimeTasks) {
+        const tasks = Array.isArray(realtimeTasks) ? realtimeTasks : [];
+        const task = tasks.find(t => t.channel_id === id);
+        let channelName = (ch.channelName || '').trim();
+        if ((!channelName || channelName === id) && task?.channel_name) channelName = task.channel_name;
+        const displayName = (channelName && channelName !== id) ? channelName : id;
+        const hasName = channelName && channelName !== id;
+        const nameStyle = hasName ? '' : 'font-family:monospace; font-size:11px;';
+
+        const card = document.createElement('div');
+        card.className = 'channel-card';
+        card.style.opacity = '0.75';
+        card.style.borderColor = 'rgba(255,193,7,0.35)';
+        card.innerHTML = `
+            <div style="min-width:0; flex:1;">
+                <div class="channel-name" style="color:#ffc107; ${nameStyle}">${displayName}</div>
+                <div class="channel-id">ID: ${id}</div>
+            </div>
+            <div style="text-align:right; flex-shrink:0; margin-left:8px;">
+                <div class="status-badge" style="background:rgba(255,193,7,0.12); color:#ffc107;">
+                    <span style="width:6px;height:6px;background:#ffc107;border-radius:50%;display:inline-block;"></span> Tab đã đóng
+                </div>
+                <div style="font-size:9px; color:#a08030; margin-top:4px;">Đóng: ${timeAgo(ch.studioTabClosedAt)}</div>
+            </div>
+        `;
+        return card;
+    }
+
+    function renderContent(channels, lastSubmitTime, lastSubmitStatus, openChannelIds, syncStatus, lastTaskFetch, realtimeTasks, tabEntries) {
+        const openSet = openChannelIds instanceof Set ? openChannelIds : new Set(openChannelIds || []);
+        const tasks = Array.isArray(realtimeTasks) ? realtimeTasks : [];
+        const channelsWithTasks = new Set(tasks.map(t => t.channel_id).filter(Boolean));
+        const entries = Array.isArray(tabEntries) ? tabEntries : [];
+
+        contentList.innerHTML = '';
+
+        // Hiển thị tất cả tab Studio đang mở (có task hay không)
+        const visibleEntries = entries.filter(e => e.channelId);
+
+        // Kênh có task nhưng tab đã đóng (không có trong tabEntries)
+        const openTabChannels = new Set(entries.map(e => e.channelId).filter(Boolean));
+        const closedWithTasks = Object.entries(channels).filter(([id, ch]) => {
+            if (!channelsWithTasks.has(id)) return false;
+            if (openTabChannels.has(id)) return false;
+            return true;
+        });
+
+        const totalCards = visibleEntries.length + closedWithTasks.length;
+
+        if (totalCards === 0) {
+            const hasOpenTabs = entries.length > 0 || openSet.size > 0;
             contentList.innerHTML = `
                 <div class="empty-state">
-                    <div class="empty-icon">📡</div>
-                    <div class="empty-text">Chưa kết nối kênh nào</div>
-                    <div class="empty-sub">Hãy mở trang YouTube Studio của các kênh bạn muốn theo dõi để tự động kết nối.</div>
+                    <div class="empty-icon">${hasOpenTabs ? '⏳' : '📡'}</div>
+                    <div class="empty-text">${hasOpenTabs ? 'Chưa có đơn realtime' : 'Chưa kết nối kênh nào'}</div>
+                    <div class="empty-sub">${hasOpenTabs
+                        ? 'Tab Studio đang mở nhưng chưa có đơn được phân công. Extension sẽ tự cập nhật khi có đơn mới.'
+                        : 'Hãy mở trang YouTube Studio của các kênh bạn muốn theo dõi để tự động kết nối.'
+                    }</div>
                 </div>
             `;
-            storageInfo.textContent = '0 kênh đang theo dõi';
+            storageInfo.textContent = '0 kênh đang có đơn';
         } else {
-            let activeCount = 0;
-            channelIds.forEach(id => {
-                const channel = channels[id];
-                const lastActiveTime = channel.lastActive ? new Date(channel.lastActive) : null;
-                const tabClosedAt = channel.studioTabClosedAt
-                    ? new Date(channel.studioTabClosedAt)
-                    : null;
-                const hasOpenStudioTab = openSet.has(id);
-                const isTabClosed =
-                    !hasOpenStudioTab &&
-                    tabClosedAt &&
-                    (!lastActiveTime || tabClosedAt >= lastActiveTime);
-                const isOnline = hasOpenStudioTab;
-                const authLogoutAt = channel.authLogoutAt ? new Date(channel.authLogoutAt) : null;
-                const isLoggedOut = authLogoutAt && (Date.now() - authLogoutAt < 86400000);
-                
-                if (isOnline) activeCount++;
-
-                const card = document.createElement('div');
-                card.className = 'channel-card';
-                const activeTime = channel.lastActive ? timeAgo(channel.lastActive) : 'Chưa có';
-                const display = displayChannelName(channel);
-
-                if (isTabClosed) {
-                    card.style.opacity = '0.75';
-                    card.style.borderColor = 'rgba(255, 193, 7, 0.35)';
-                    card.innerHTML = `
-                        <div>
-                            <div class="channel-name" style="color: #ffc107;">${display.title}</div>
-                            <div class="channel-id">${display.subtitle}</div>
-                        </div>
-                        <div style="text-align: right;">
-                            <div class="status-badge" style="background: rgba(255, 193, 7, 0.12); color: #ffc107;">
-                                <span style="width:6px; height:6px; background-color: #ffc107; border-radius: 50%; display: inline-block;"></span> Tab Studio đã đóng
-                            </div>
-                            <div style="font-size: 9px; color: #a08030; margin-top: 4px;">Đóng tab: ${timeAgo(channel.studioTabClosedAt)}</div>
-                        </div>
-                    `;
-                } else if (isLoggedOut && !isOnline) {
-                    card.style.opacity = '0.7';
-                    card.style.borderColor = 'rgba(255, 120, 80, 0.35)';
-                    card.innerHTML = `
-                        <div>
-                            <div class="channel-name" style="color: #f0a080;">${display.title}</div>
-                            <div class="channel-id">${display.subtitle}</div>
-                        </div>
-                        <div style="text-align: right;">
-                            <div class="status-badge" style="background: rgba(255, 120, 80, 0.15); color: #f0a080;">
-                                <span style="width:6px; height:6px; background-color: #f0a080; border-radius: 50%; display: inline-block;"></span> Đã logout Gmail
-                            </div>
-                            <div style="font-size: 9px; color: #a06050; margin-top: 4px;">${timeAgo(channel.authLogoutAt)}</div>
-                        </div>
-                    `;
-                } else if (!hasOpenStudioTab) {
-                    card.style.opacity = '0.55';
-                    card.style.filter = 'grayscale(60%)';
-                    card.style.borderColor = '#222';
-                    card.style.background = 'rgba(255,255,255,0.01)';
-                    card.style.boxShadow = 'none';
-                    card.innerHTML = `
-                        <div>
-                            <div class="channel-name" style="color: #888;">${display.title}</div>
-                            <div class="channel-id">${display.subtitle}</div>
-                        </div>
-                        <div style="text-align: right;">
-                            <div class="status-badge" style="background: rgba(255, 255, 255, 0.05); color: #888;">
-                                <span style="width:6px; height:6px; background-color: #888; border-radius: 50%; display: inline-block;"></span> Ngoại tuyến
-                            </div>
-                            <div style="font-size: 9px; color: #555; margin-top: 4px;">Không có tab Studio — cập nhật: ${activeTime}</div>
-                        </div>
-                    `;
-                } else if (isOnline) {
-                    card.innerHTML = `
-                        <div>
-                            <div class="channel-name">${display.title}</div>
-                            <div class="channel-id">${display.subtitle}</div>
-                        </div>
-                        <div style="text-align: right;">
-                            <div class="status-badge">
-                                <span class="pulse-dot" style="width:6px; height:6px; box-shadow:0 0 6px var(--accent-green);"></span> Đang hoạt động
-                            </div>
-                            <div style="font-size: 9px; color: var(--text-muted); margin-top: 4px;">Cập nhật: ${activeTime}</div>
-                        </div>
-                    `;
-                } else {
-                    card.style.opacity = '0.55';
-                    card.style.filter = 'grayscale(60%)';
-                    card.style.borderColor = '#222';
-                    card.style.background = 'rgba(255,255,255,0.01)';
-                    card.style.boxShadow = 'none';
-                    card.innerHTML = `
-                        <div>
-                            <div class="channel-name" style="color: #888;">${display.title}</div>
-                            <div class="channel-id">${display.subtitle}</div>
-                        </div>
-                        <div style="text-align: right;">
-                            <div class="status-badge" style="background: rgba(255, 255, 255, 0.05); color: #888;">
-                                <span style="width:6px; height:6px; background-color: #888; border-radius: 50%; display: inline-block;"></span> Ngoại tuyến
-                            </div>
-                            <div style="font-size: 9px; color: #555; margin-top: 4px;">Cập nhật: ${activeTime}</div>
-                        </div>
-                    `;
-                }
-                contentList.appendChild(card);
+            visibleEntries.forEach(entry => {
+                contentList.appendChild(buildTabCard(entry, channels, realtimeTasks));
             });
-            storageInfo.textContent = `${activeCount} đang hoạt động / ${channelIds.length} tổng số`;
+            closedWithTasks.forEach(([id, ch]) => {
+                contentList.appendChild(buildClosedChannelCard(id, ch, realtimeTasks));
+            });
+            const activeCount = visibleEntries.length;
+            const uniqueChannels = new Set([...visibleEntries.map(e => e.channelId), ...closedWithTasks.map(([id]) => id)]).size;
+            storageInfo.textContent = `${activeCount} tab đang hoạt động / ${uniqueChannels} kênh`;
         }
 
         renderSyncInfo(lastSubmitTime, lastSubmitStatus, syncStatus, lastTaskFetch);
@@ -316,10 +371,16 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function init() {
         const tabs = await new Promise((resolve) => {
-            chrome.tabs.query(
-                { url: '*://studio.youtube.com/channel/*' },
-                (result) => resolve(result || []),
-            );
+            chrome.tabs.query({ url: '*://studio.youtube.com/*' }, (result) => {
+                const list = (result || []).filter((tab) => {
+                    const url = tab.url || '';
+                    return (
+                        typeof AuthLogoutUtils !== 'undefined' &&
+                        AuthLogoutUtils.isStudioRealtimeAnalyticsUrl(url)
+                    );
+                });
+                resolve(list);
+            });
         });
         const openChannelIds = new Set();
         for (const tab of tabs) {
@@ -327,8 +388,34 @@ document.addEventListener('DOMContentLoaded', () => {
             if (cid) openChannelIds.add(cid);
         }
 
+        const registered = await new Promise((resolve) => {
+            chrome.runtime.sendMessage({ type: 'GET_OPEN_STUDIO_CHANNEL_IDS' }, (res) => {
+                if (chrome.runtime.lastError || !res?.ok) {
+                    resolve([]);
+                    return;
+                }
+                resolve(res.channelIds || []);
+            });
+        });
+        registered.forEach((id) => openChannelIds.add(id));
+
         chrome.runtime.sendMessage({ type: 'RECONCILE_STUDIO_TABS' }, () => {
             if (chrome.runtime.lastError) { /* ignore */ }
+        });
+
+        // Fetch đơn một lần khi popup mở (nếu có kênh và chưa fetch trong session này)
+        if (!hasFetchedOnOpen && openChannelIds.size > 0) {
+            hasFetchedOnOpen = true;
+            chrome.runtime.sendMessage({ type: 'FETCH_REALTIME_TASKS_NOW' }, () => {
+                if (chrome.runtime.lastError) { /* ignore */ }
+            });
+        }
+
+        const tabEntries = await new Promise((resolve) => {
+            chrome.runtime.sendMessage({ type: 'GET_STUDIO_TAB_ENTRIES' }, (res) => {
+                if (chrome.runtime.lastError || !res?.ok) { resolve([]); return; }
+                resolve(res.entries || []);
+            });
         });
 
         chrome.storage.local.get({
@@ -340,19 +427,26 @@ document.addEventListener('DOMContentLoaded', () => {
             syncStatus: null,
         }, (result) => {
             const rawChannels = result.channels || {};
-            const channels = normalizeChannelsMap(rawChannels);
-            const rawKeySig = Object.keys(rawChannels).sort().join('|');
-            const normKeySig = Object.keys(channels).sort().join('|');
-            if (rawKeySig !== normKeySig) {
-                chrome.storage.local.set({ channels });
+            const pruned = normalizeChannelsMap(rawChannels);
+            for (const key of Object.keys(pruned)) {
+                if (!key.startsWith('UC')) continue;
+                if (!pruned[key].lastActive && !openChannelIds.has(key)) {
+                    delete pruned[key];
+                }
             }
+            if (JSON.stringify(pruned) !== JSON.stringify(rawChannels)) {
+                chrome.storage.local.set({ channels: pruned });
+            }
+
             renderContent(
-                channels,
+                pruned,
                 result.lastSubmitTime,
                 result.lastSubmitStatus,
                 openChannelIds,
                 result.syncStatus,
                 result.lastTaskFetch,
+                result.realtimeTasks || [],
+                tabEntries,
             );
         });
     }
@@ -383,8 +477,15 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             // Find all YouTube Studio tabs matching the pattern
             const tabs = await new Promise((resolve) => {
-                chrome.tabs.query({ url: "*://studio.youtube.com/channel/*" }, (result) => {
-                    resolve(result || []);
+                chrome.tabs.query({ url: "*://studio.youtube.com/*" }, (result) => {
+                    const list = (result || []).filter((tab) => {
+                        const url = tab.url || '';
+                        return (
+                            typeof AuthLogoutUtils !== 'undefined' &&
+                            AuthLogoutUtils.isStudioRealtimeAnalyticsUrl(url)
+                        );
+                    });
+                    resolve(list);
                 });
             });
 
@@ -423,6 +524,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
             cycleTabsBtn.disabled = false;
             cycleTabsBtn.innerHTML = originalText;
+            chrome.runtime.sendMessage({ type: 'FETCH_REALTIME_TASKS_NOW' }, () => {
+                if (chrome.runtime.lastError) { /* ignore */ }
+            });
+            scheduleInit();
             alert(`🎉 Đã kích hoạt và tải lại thành công ${tabs.length} tab YouTube Studio!`);
         } catch (err) {
             console.error("[YT Dashboard] Error cycling tabs:", err);
@@ -451,6 +556,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     let initDebounceTimer = null;
+    let hasFetchedOnOpen = false;
     function scheduleInit() {
         if (initDebounceTimer) clearTimeout(initDebounceTimer);
         initDebounceTimer = setTimeout(() => {

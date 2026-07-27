@@ -25,7 +25,7 @@
     await chrome.storage.session.set({ [STUDIO_TAB_SESSION_KEY]: registry });
   }
 
-  function registerStudioTab(tabId, url) {
+  function registerStudioTab(tabId, url, channelIdOverride) {
     if (
       !url ||
       !globalThis.AuthLogoutUtils?.isStudioRealtimeAnalyticsUrl?.(url)
@@ -33,7 +33,10 @@
       return null;
     }
     tabStudioUrls.set(tabId, url);
-    const channelId = extractChannelIdFromStudioUrl(url);
+    const channelId =
+      globalThis.AuthLogoutUtils?.normalizeChannelId?.(channelIdOverride) ||
+      extractChannelIdFromStudioUrl(url) ||
+      globalThis.AuthLogoutUtils?.resolveChannelIdFromStudioUrl?.(url);
     if (!channelId) return null;
     const info = { channelId, url };
     studioTabById.set(tabId, info);
@@ -41,6 +44,27 @@
       console.error("[YT TabRegistry] persist failed:", err);
     });
     return info;
+  }
+
+  function registerStudioTabChannel(tabId, channelId, url) {
+    const id = globalThis.AuthLogoutUtils?.normalizeChannelId?.(channelId);
+    if (!id || !tabId) return null;
+    const resolvedUrl = url || tabStudioUrls.get(tabId) || "";
+    if (resolvedUrl) tabStudioUrls.set(tabId, resolvedUrl);
+    const info = { channelId: id, url: resolvedUrl };
+    studioTabById.set(tabId, info);
+    persistStudioTabRegistry().catch((err) => {
+      console.error("[YT TabRegistry] persist failed:", err);
+    });
+    return info;
+  }
+
+  function getRegisteredChannelIds() {
+    const ids = new Set();
+    studioTabById.forEach((info) => {
+      if (info?.channelId) ids.add(info.channelId);
+    });
+    return [...ids];
   }
 
   async function getStudioTabInfo(tabId) {
@@ -70,9 +94,7 @@
   async function syncStudioTabRegistryFromBrowser() {
     studioTabById.clear();
     tabStudioUrls.clear();
-    const tabs = await chrome.tabs.query({
-      url: "*://studio.youtube.com/channel/*",
-    });
+    const tabs = await chrome.tabs.query({ url: "*://studio.youtube.com/*" });
     for (const tab of tabs) {
       const url = tab.url || "";
       if (globalThis.AuthLogoutUtils?.isStudioRealtimeAnalyticsUrl?.(url)) {
@@ -134,6 +156,8 @@
     tabStudioUrls,
     extractChannelIdFromStudioUrl,
     registerStudioTab,
+    registerStudioTabChannel,
+    getRegisteredChannelIds,
     getStudioTabInfo,
     forgetStudioTab,
     syncStudioTabRegistryFromBrowser,
