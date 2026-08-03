@@ -104,6 +104,7 @@
       if (/^\/video\/[^/]+\/analytics\//i.test(path)) return true;
       if (!path.includes("/analytics/")) return false;
       if (u.searchParams.get("entity_type") === "VIDEO") return true;
+      if (/\/video\/[^/]+/i.test(path)) return true;
       const entityId = u.searchParams.get("entity_id");
       if (entityId && !normalizeChannelId(entityId)) return true;
       return false;

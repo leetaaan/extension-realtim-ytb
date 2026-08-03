@@ -76,24 +76,10 @@ async function markChannelTabClosed(channelId, at) {
 /**
  * Tab analytics chi tiết video: /analytics/.../explore?entity_type=VIDEO
  * Không phải tab overview kênh → không đánh dấu kênh offline khi đóng.
+ * Delegate sang AuthLogoutUtils để tránh logic bị tách đôi.
  */
 function isVideoDetailAnalyticsUrl(url) {
-  if (!url || !String(url).includes("studio.youtube.com")) {
-    return false;
-  }
-  try {
-    const u = new URL(url);
-    const path = u.pathname || "";
-    if (/^\/video\/[^/]+\/analytics\//i.test(path)) return true;
-    if (!path.includes("/analytics/")) return false;
-    if (u.searchParams.get("entity_type") === "VIDEO") return true;
-    if (/\/video\/[^/]+/i.test(path)) return true;
-    const entityId = u.searchParams.get("entity_id");
-    if (entityId && !AuthLogoutUtils.normalizeChannelId(entityId)) return true;
-    return false;
-  } catch {
-    return false;
-  }
+  return AuthLogoutUtils.isVideoDetailAnalyticsUrl(url);
 }
 
 const tabCloseNotifyInFlight = new Set();
@@ -164,9 +150,9 @@ async function handleStudioTabClosed(studioInfo, options = {}) {
       console.warn(
         `[YT Background] Tab chi tiết video đóng — ${channelName} (${channelId}), videoId=${videoId}; kênh vẫn còn tab khác`,
       );
-      if (videoHasTask()) {
-        await notifyVideoDetailTabClosed({ channelId, channelName, videoId, videoTitle });
-      }
+      // if (videoHasTask()) {
+      //   await notifyVideoDetailTabClosed({ channelId, channelName, videoId, videoTitle });
+      // }
       return;
     }
 
@@ -183,9 +169,9 @@ async function handleStudioTabClosed(studioInfo, options = {}) {
     console.warn(
       `[YT Background] Tab chi tiết video đóng (tab cuối) — ${channelName} (${channelId}), videoId=${videoId}; đánh dấu kênh offline`,
     );
-    if (videoHasTask()) {
-      await notifyVideoDetailTabClosed({ channelId, channelName, videoId, videoTitle });
-    }
+    // if (videoHasTask()) {
+    //   await notifyVideoDetailTabClosed({ channelId, channelName, videoId, videoTitle });
+    // }
     // fall-through → xử lý offline bên dưới
   }
 
@@ -257,18 +243,31 @@ const API_LABEL_A = "API A — GET realtime-view-orders";
 const API_LABEL_B = "API B — POST realtime-view-data/batch";
 const API_BASE_FINGERPRINT_KEY = "apiBaseFingerprint";
 
-/** Gửi view batch — tối thiểu 30s/lần (tránh spam API B). */
-const SUBMIT_BATCH_INTERVAL_MS = 30 * 1000;
-
 /** Heartbeat ping — 60s/lần. Alarm 1 phút + content script trigger (debounce 55s). */
 const HEARTBEAT_RETRY_ATTEMPTS = 3;
 const HEARTBEAT_RETRY_DELAY_MS = 5 * 1000;
 /** Debounce: tránh ping 2 lần cùng lúc khi alarm + content script cùng fire. */
 const HEARTBEAT_MIN_INTERVAL_MS = 55 * 1000;
-let lastHeartbeatSubmitAt = 0;
+
+/** Video-heartbeat — ping 1 phút/lần, tương tự channel-heartbeat. */
+const VIDEO_HEARTBEAT_MIN_INTERVAL_MS = 55 * 1000;
+
+/**
+ * Persist heartbeat timestamps vào session storage — survive service worker restart.
+ * chrome.storage.session tồn tại suốt browser session, xóa khi browser đóng.
+ */
+async function getHeartbeatTimestamps() {
+  const { lastHeartbeatSubmitAt = 0, lastVideoHeartbeatAt = 0 } =
+    await chrome.storage.session.get({
+      lastHeartbeatSubmitAt: 0,
+      lastVideoHeartbeatAt: 0,
+    });
+  return { lastHeartbeatSubmitAt, lastVideoHeartbeatAt };
+}
 
 async function maybeSubmitChannelHeartbeat(reason = "alarm") {
   const now = Date.now();
+  const { lastHeartbeatSubmitAt } = await getHeartbeatTimestamps();
   if (now - lastHeartbeatSubmitAt < HEARTBEAT_MIN_INTERVAL_MS) {
     const ago = Math.round((now - lastHeartbeatSubmitAt) / 1000);
     console.warn(
@@ -276,7 +275,7 @@ async function maybeSubmitChannelHeartbeat(reason = "alarm") {
     );
     return;
   }
-  lastHeartbeatSubmitAt = now;
+  await chrome.storage.session.set({ lastHeartbeatSubmitAt: now });
   await submitChannelHeartbeat(reason);
 }
 
@@ -285,7 +284,6 @@ const SYNC_REASON = {
   NO_TASKS: "no_tasks",
   NO_ACTIVE_CHANNELS: "no_active_channels",
   NO_PAYLOAD: "no_payload",
-  DEDUP: "dedup",
   SUCCESS: "success",
   ERROR: "error",
 };
@@ -317,7 +315,21 @@ function buildApiBase(endpoint) {
   return `${normalized}${API_PUBLIC_PATH}`;
 }
 
+/** Cache config trong memory — tránh đọc storage mỗi lần gọi API. */
+let _apiConfigCache = null;
+let _apiConfigCachedAt = 0;
+const API_CONFIG_CACHE_TTL_MS = 30 * 1000;
+
+function _invalidateApiConfigCache() {
+  _apiConfigCache = null;
+  _apiConfigCachedAt = 0;
+}
+
 async function getApiConfig() {
+  const now = Date.now();
+  if (_apiConfigCache && now - _apiConfigCachedAt < API_CONFIG_CACHE_TTL_MS) {
+    return _apiConfigCache;
+  }
   const stored = await chrome.storage.local.get({
     apiEndpoint: "",
     apiKey: "",
@@ -331,7 +343,9 @@ async function getApiConfig() {
   } catch {
     apiHost = "";
   }
-  return { apiEndpoint, apiBase, apiKey, apiHost };
+  _apiConfigCache = { apiEndpoint, apiBase, apiKey, apiHost };
+  _apiConfigCachedAt = now;
+  return _apiConfigCache;
 }
 
 /** Đổi API base → reset state để test lại được cảnh báo ok→error. */
@@ -401,6 +415,27 @@ async function reconcileChannelsWithoutOpenTabs() {
       { channelId, url: "" },
       { source: "reconcile" },
     );
+  }
+}
+
+/**
+ * Xóa channels không active quá 7 ngày khỏi storage.
+ * Chạy mỗi giờ qua alarm "pruneStorage" — tránh storage phình to khi treo lâu dài.
+ */
+async function pruneStaleChannels() {
+  const STALE_MS = 7 * 24 * 60 * 60 * 1000;
+  const { channels } = await chrome.storage.local.get({ channels: {} });
+  let pruned = 0;
+  for (const [id, ch] of Object.entries(channels)) {
+    const lastActive = ch.lastActive ? new Date(ch.lastActive).getTime() : 0;
+    if (Date.now() - lastActive > STALE_MS) {
+      delete channels[id];
+      pruned++;
+    }
+  }
+  if (pruned > 0) {
+    await chrome.storage.local.set({ channels });
+    console.warn(`[pruneStorage] Đã xóa ${pruned} kênh không active > 7 ngày`);
   }
 }
 
@@ -548,13 +583,13 @@ async function handleAuthLogoutEvent(payload) {
     stored.realtimeTasks || [],
   );
 
-  await notifyAuthLogout({
-    channelId,
-    channelName,
-    reason: payload.reason,
-    signInUrl: payload.signInUrl,
-    ...ctx,
-  });
+  // await notifyAuthLogout({
+  //   channelId,
+  //   channelName,
+  //   reason: payload.reason,
+  //   signInUrl: payload.signInUrl,
+  //   ...ctx,
+  // });
 
   console.warn(
     `[YT Background] Auth logout detected for ${channelName} (${channelId}): ${payload.reason}`,
@@ -700,7 +735,8 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         );
       }
       if (channelId) {
-        // Debounce 2s — content script có thể gửi STUDIO_CHANNEL_REGISTERED nhiều lần
+        // Tab mới mở — bypass guard 2 phút, fetch task ngay sau 2s debounce
+        lastFetchTasksAt = 0;
         scheduleFetchRealtimeTasks(2000);
       }
     })()
@@ -914,36 +950,32 @@ chrome.runtime.onStartup.addListener(() => {
 function setupAlarms() {
   chrome.alarms.clearAll(() => {
     chrome.alarms.create("fetchTasks", { periodInMinutes: 2 });
+    chrome.alarms.create("submitBatch", { periodInMinutes: 1 });
     chrome.alarms.create("channelHeartbeat", { periodInMinutes: 1 });
+    chrome.alarms.create("videoHeartbeat", { periodInMinutes: 1 });
     chrome.alarms.create("autoCycle", { periodInMinutes: 5 });
-    chrome.alarms.create("apiHealthProbe", { periodInMinutes: 1 });
-    chrome.alarms.create("reconcileStudioTabs", { periodInMinutes: 1 });
+    chrome.alarms.create("reconcileStudioTabs", { periodInMinutes: 5 });
+    chrome.alarms.create("pruneStorage", { periodInMinutes: 60 });
   });
 }
 
-let submitInterval = null;
-function startSubmissionLoop() {
-  if (submitInterval) clearInterval(submitInterval);
-  submitInterval = setInterval(() => {
-    submitRealtimeData().catch((err) =>
-      console.error("[YT Background] submitRealtimeData interval:", err),
-    );
-  }, SUBMIT_BATCH_INTERVAL_MS);
-}
-startSubmissionLoop();
-
 chrome.alarms.onAlarm.addListener((alarm) => {
   const run = async () => {
-    if (alarm.name === "fetchTasks") {
+    if (alarm.name === "submitBatch") {
+      await submitRealtimeData();
+    } else if (alarm.name === "fetchTasks") {
+      lastFetchTasksAt = Date.now();
       await fetchRealtimeTasks();
-    } else if (alarm.name === "apiHealthProbe") {
-      await probeSeedingApiHealth();
     } else if (alarm.name === "channelHeartbeat") {
       await maybeSubmitChannelHeartbeat("alarm");
+    } else if (alarm.name === "videoHeartbeat") {
+      await maybeSubmitVideoHeartbeat("alarm");
     } else if (alarm.name === "autoCycle") {
       await handleAutoCycle();
     } else if (alarm.name === "reconcileStudioTabs") {
       await reconcileChannelsWithoutOpenTabs();
+    } else if (alarm.name === "pruneStorage") {
+      await pruneStaleChannels();
     }
   };
   run().catch((err) =>
@@ -953,12 +985,18 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
 let fetchTasksDebounceTimer = null;
 let fetchTasksScheduledAt = Infinity;
+let lastFetchTasksAt = 0;
+/** Tránh trigger fetchRealtimeTasks quá thường khi nhiều tab cùng write storage. */
+const FETCH_TASKS_MIN_INTERVAL_MS = 2 * 60 * 1000;
 
 /**
  * Debounce fetchRealtimeTasks.
  * Chỉ rút ngắn delay (nếu timer đang chờ lâu hơn), không kéo dài.
+ * Guard minimum interval 2 phút để tránh bị trigger liên tục bởi storage.onChanged.
  */
-function scheduleFetchRealtimeTasks(delayMs = 8000) {
+function scheduleFetchRealtimeTasks(delayMs = 60000) {
+  // Không schedule nếu vừa chạy trong khoảng FETCH_TASKS_MIN_INTERVAL_MS
+  if (Date.now() - lastFetchTasksAt < FETCH_TASKS_MIN_INTERVAL_MS) return;
   const targetTime = Date.now() + delayMs;
   // Không overwrite nếu timer hiện tại sẽ fire sớm hơn
   if (fetchTasksDebounceTimer && targetTime >= fetchTasksScheduledAt) return;
@@ -967,6 +1005,7 @@ function scheduleFetchRealtimeTasks(delayMs = 8000) {
   fetchTasksDebounceTimer = setTimeout(() => {
     fetchTasksDebounceTimer = null;
     fetchTasksScheduledAt = Infinity;
+    lastFetchTasksAt = Date.now();
     fetchRealtimeTasks().catch((err) =>
       console.error("[YT Background] fetchRealtimeTasks debounced:", err),
     );
@@ -974,7 +1013,11 @@ function scheduleFetchRealtimeTasks(delayMs = 8000) {
 }
 
 chrome.storage.onChanged.addListener((changes, namespace) => {
-  if (namespace === "local" && changes.channels) {
+  if (namespace !== "local") return;
+  if (changes.apiEndpoint || changes.apiKey) {
+    _invalidateApiConfigCache();
+  }
+  if (changes.channels) {
     scheduleFetchRealtimeTasks(8000);
   }
 });
@@ -1003,8 +1046,9 @@ function apiFailureMessage(json, response, raw) {
 
 /**
  * Ghi kết quả gọi API vào state (apiA / apiB). Telegram chỉ khi phase đổi ok→error.
+ * @param {string} apiHost - Truyền từ caller để tránh đọc storage lần thứ 3.
  */
-async function recordApiCallResult(apiLabel, failureCtx, result) {
+async function recordApiCallResult(apiLabel, failureCtx, result, { apiHost = "" } = {}) {
   const ok = !!result.ok;
   let message = "";
   let status = 0;
@@ -1026,7 +1070,9 @@ async function recordApiCallResult(apiLabel, failureCtx, result) {
     ok ? `HTTP ${status}` : message,
   );
 
-  const { apiHost } = await getApiConfig();
+  if (!apiHost) {
+    ({ apiHost } = await getApiConfig());
+  }
   const stateResult = await ApiCallState.applyFromApiLabel(
     apiLabel,
     {
@@ -1067,7 +1113,7 @@ async function recordApiCallResult(apiLabel, failureCtx, result) {
  * Gọi API A tối thiểu — luôn chạy kể cả không có kênh active (để bắt 404 / mất mạng).
  */
 async function probeSeedingApiHealth(options = {}) {
-  const { apiBase, apiKey } = await getApiConfig();
+  const { apiBase, apiKey, apiHost } = await getApiConfig();
   if (!apiBase || !apiKey) {
     return {
       ok: false,
@@ -1112,7 +1158,7 @@ async function probeSeedingApiHealth(options = {}) {
           json,
           raw,
           forceNotify: true,
-        });
+        }, { apiHost });
         return { ok: false, status, message, telegram };
       }
       console.warn("[YT Background] API health probe failed:", message);
@@ -1131,7 +1177,7 @@ async function probeSeedingApiHealth(options = {}) {
         ok: false,
         error: err,
         forceNotify: true,
-      });
+      }, { apiHost });
       return {
         ok: false,
         status: 0,
@@ -1159,7 +1205,7 @@ async function fetchRealtimeTasks() {
 
   try {
     await ensureApiBaseFingerprintSync();
-    const { apiBase, apiKey } = await getApiConfig();
+    const { apiBase, apiKey, apiHost } = await getApiConfig();
     if (!apiBase || !apiKey) {
       return;
     }
@@ -1194,7 +1240,7 @@ async function fetchRealtimeTasks() {
     params.append("format", "channels");
     params.append("page", "1");
     params.append("limit", "100");
-    channelIds.forEach((id) => params.append("channel_ids[]", id));
+    params.append("channel_ids", channelIds.join(","));
 
     const url = `${apiBase}/realtime-view-orders?${params.toString()}`;
     console.warn("[YT Background] API A GET", url);
@@ -1215,7 +1261,7 @@ async function fetchRealtimeTasks() {
         response,
         json,
         raw,
-      });
+      }, { apiHost });
       return;
     }
 
@@ -1224,7 +1270,7 @@ async function fetchRealtimeTasks() {
       response,
       json,
       raw,
-    });
+    }, { apiHost });
 
     const tasks = json.data.channels || [];
     const activeSet = new Set(channelIds);
@@ -1276,7 +1322,7 @@ async function fetchRealtimeTasks() {
     await recordApiCallResult(API_LABEL_A, failureCtx, {
       ok: false,
       error: err,
-    });
+    }, { apiHost });
   }
 }
 
@@ -1288,7 +1334,7 @@ async function submitRealtimeData() {
 
   try {
     await ensureApiBaseFingerprintSync();
-    const { apiBase, apiKey } = await getApiConfig();
+    const { apiBase, apiKey, apiHost } = await getApiConfig();
     if (!apiBase || !apiKey) {
       await writeSyncStatus(
         SYNC_REASON.NO_API_CONFIG,
@@ -1300,11 +1346,9 @@ async function submitRealtimeData() {
     const result = await chrome.storage.local.get({
       channels: {},
       realtimeTasks: [],
-      lastSubmittedPayloadString: "",
     });
     const channels = result.channels || {};
     const tasks = result.realtimeTasks || [];
-    const lastSubmittedPayloadString = result.lastSubmittedPayloadString || "";
 
     if (tasks.length === 0) {
       await writeSyncStatus(
@@ -1373,14 +1417,6 @@ async function submitRealtimeData() {
 
     const payload = { channels: payloadChannels };
     failureCtx = buildApiBFailureContext(channels, payloadChannels);
-    const currentPayloadString = JSON.stringify(payload);
-    if (currentPayloadString === lastSubmittedPayloadString) {
-      await writeSyncStatus(
-        SYNC_REASON.DEDUP,
-        "View không đổi — giữ lần gửi trước",
-      );
-      return;
-    }
 
     const response = await fetch(`${apiBase}/realtime-view-data/batch`, {
       method: "POST",
@@ -1405,7 +1441,7 @@ async function submitRealtimeData() {
         response,
         json,
         raw,
-      });
+      }, { apiHost });
       return;
     }
 
@@ -1414,7 +1450,7 @@ async function submitRealtimeData() {
       response,
       json,
       raw,
-    });
+    }, { apiHost });
 
     const successMessage =
       json.message || (json.error_code === 0 ? "Success" : "Failed");
@@ -1422,7 +1458,6 @@ async function submitRealtimeData() {
       lastSubmitTime: new Date().toISOString(),
       lastSubmitStatus: successMessage,
       lastSubmitPayload: payload,
-      lastSubmittedPayloadString: currentPayloadString,
     });
     await writeSyncStatus(SYNC_REASON.SUCCESS, successMessage);
   } catch (err) {
@@ -1439,7 +1474,74 @@ async function submitRealtimeData() {
     await recordApiCallResult(API_LABEL_B, failureCtx, {
       ok: false,
       error: err,
+    }, { apiHost });
+  }
+}
+
+/**
+ * API C: POST video-heartbeat — ping định kỳ khi tab video detail đang mở.
+ * Chỉ gửi video ID của tab video đang mở, không gửi toàn bộ task.
+ * - Alarm "videoHeartbeat" mỗi 1 phút → gọi maybeSubmitVideoHeartbeat("alarm")
+ */
+async function maybeSubmitVideoHeartbeat(reason = "alarm") {
+  const now = Date.now();
+  const { lastVideoHeartbeatAt } = await getHeartbeatTimestamps();
+  if (now - lastVideoHeartbeatAt < VIDEO_HEARTBEAT_MIN_INTERVAL_MS) return;
+
+  // Chỉ lấy video ID từ tab video analytics chuyên biệt (/video/VIDEO_ID/analytics/)
+  // Không dùng isVideoDetailAnalyticsUrl vì nó match cả channel analytics có entity_type=VIDEO
+  const allTabs = await chrome.tabs.query({ url: "*://studio.youtube.com/video/*" });
+  const openVideoIds = new Set();
+  for (const t of allTabs) {
+    const url = t.url || "";
+    try {
+      const path = new URL(url).pathname;
+      if (!/^\/video\/[^/]+\/analytics\//i.test(path)) continue;
+    } catch {
+      continue;
+    }
+    const videoId = AuthLogoutUtils.extractVideoIdFromStudioUrl(url);
+    if (videoId) openVideoIds.add(videoId);
+  }
+  if (openVideoIds.size === 0) return;
+
+  const { apiBase, apiKey } = await getApiConfig();
+  if (!apiBase || !apiKey) return;
+
+  // Match video ID trong tab với orders để lấy order_id
+  const { realtimeTasks } = await chrome.storage.local.get({
+    realtimeTasks: [],
+  });
+  const videos = (realtimeTasks || []).flatMap((t) =>
+    (t.videos || [])
+      .filter((v) => openVideoIds.has(v.video_id))
+      .map((v) => ({ order_id: v.order_id, video_id: v.video_id })),
+  );
+  if (videos.length === 0) return;
+
+  // Persist timestamp vào session storage — survive service worker restart
+  await chrome.storage.session.set({ lastVideoHeartbeatAt: now });
+
+  console.warn(
+    `[video-heartbeat] ${reason}: ping ${videos.length} video(s):`,
+    videos.map((v) => v.video_id).join(", "),
+  );
+
+  try {
+    const response = await fetch(`${apiBase}/video-heartbeat`, {
+      method: "POST",
+      headers: {
+        "X-Api-Key": apiKey,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ videos }),
     });
+    const { json } = await parseApiJsonResponse(response);
+    if (!response.ok || (json?.error_code != null && json.error_code !== 0)) {
+      console.warn("[video-heartbeat] failed:", response.status, json);
+    }
+  } catch (err) {
+    console.warn("[video-heartbeat] error:", err.message);
   }
 }
 
@@ -1452,6 +1554,18 @@ async function submitChannelHeartbeat(reason = "alarm") {
     await ensureApiBaseFingerprintSync();
     const { apiBase, apiKey } = await getApiConfig();
     if (!apiBase || !apiKey) {
+      return;
+    }
+
+    // Chỉ ping khi có tab channel thực sự — không ping khi chỉ mở tab video
+    const allTabs = await chrome.tabs.query({ url: "*://studio.youtube.com/*" });
+    const hasChannelTab = allTabs.some(
+      (t) =>
+        AuthLogoutUtils.isStudioRealtimeAnalyticsUrl(t.url || "") &&
+        !isVideoDetailAnalyticsUrl(t.url || ""),
+    );
+    if (!hasChannelTab) {
+      console.warn("[heartbeat] skipped — no channel tab open (only video tabs)");
       return;
     }
 
@@ -1531,44 +1645,25 @@ async function handleAutoCycle() {
       autoCycleEnabled: false,
       lastCycleIndex: 0,
     });
-    if (!result.autoCycleEnabled) {
-      return;
-    }
+    if (!result.autoCycleEnabled) return;
 
-    const tabs = await new Promise((resolve) => {
-      chrome.tabs.query({ url: "*://studio.youtube.com/*" }, (res) => {
-        const list = (res || []).filter((tab) =>
-          AuthLogoutUtils.isStudioRealtimeAnalyticsUrl(tab.url || ""),
-        );
-        resolve(list);
-      });
-    });
+    const allTabs = await chrome.tabs.query({ url: "*://studio.youtube.com/*" });
+    const tabs = (allTabs || []).filter((tab) =>
+      AuthLogoutUtils.isStudioRealtimeAnalyticsUrl(tab.url || ""),
+    );
 
-    if (tabs.length === 0) {
-      return;
-    }
+    if (tabs.length === 0) return;
 
     let nextIndex = (result.lastCycleIndex + 1) % tabs.length;
-    if (nextIndex >= tabs.length || nextIndex < 0) {
-      nextIndex = 0;
-    }
+    if (nextIndex >= tabs.length || nextIndex < 0) nextIndex = 0;
 
     const tab = tabs[nextIndex];
 
     if (tab.windowId) {
-      await new Promise((resolve) => {
-        chrome.windows.update(tab.windowId, { focused: true }, () => resolve());
-      });
+      await chrome.windows.update(tab.windowId, { focused: true });
     }
-
-    await new Promise((resolve) => {
-      chrome.tabs.update(tab.id, { active: true }, () => resolve());
-    });
-
-    await new Promise((resolve) => {
-      chrome.tabs.reload(tab.id, {}, () => resolve());
-    });
-
+    await chrome.tabs.update(tab.id, { active: true });
+    await chrome.tabs.reload(tab.id);
     await chrome.storage.local.set({ lastCycleIndex: nextIndex });
   } catch (err) {
     console.error("[YT Background] Auto-Cycle failed:", err);

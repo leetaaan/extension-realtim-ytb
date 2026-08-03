@@ -1085,6 +1085,7 @@
 
     let attempts = 0;
     let heartbeatStarted = false;
+    let nameResolved = false;
 
     function tryRegister() {
       attempts++;
@@ -1093,11 +1094,19 @@
       if (info.channelId === "unknown") {
         return false;
       }
+
       if (!heartbeatStarted) {
         heartbeatStarted = true;
         startHeartbeat();
       }
-      return true;
+
+      // Tiếp tục poll cho đến khi lấy được tên kênh
+      if (!nameResolved && info.channelName) {
+        nameResolved = true;
+        sendChannelActive(info);
+      }
+
+      return nameResolved;
     }
 
     const interval = setInterval(() => {
