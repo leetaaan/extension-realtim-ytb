@@ -188,55 +188,6 @@ function buildServerFailureAlertText(apiLabel, details = {}) {
   return lines.join("\n");
 }
 
-const AUTH_LOGOUT_REASON_LABELS = {
-  tab_redirect: "Tab chuyển sang trang đăng nhập Google",
-  page_redirect: "Trang Studio redirect sang đăng nhập",
-  api_unauthorized: "API Studio trả 401/403 (phiên hết hạn)",
-  sign_in_dom: "Tiêu đề trang báo đăng nhập",
-  unknown: "Không xác định",
-};
-
-function buildAuthLogoutAlertText(details = {}) {
-  const { resolveChannelLabel } = getChannelNameUtils();
-  const channelLabel = resolveChannelLabel(
-    details.channelName,
-    details.channelId,
-  );
-  const lines = [
-    details.isTest
-      ? "🧪 <b>[YT Extension] TEST — Gmail / YouTube đã logout</b>"
-      : "🔐 <b>[YT Extension] Gmail / YouTube đã logout</b>",
-    "",
-    channelLabel
-      ? `📺 Kênh: ${escapeTelegramHtml(channelLabel)}`
-      : "📺 Kênh: <i>(chưa lấy được tên kênh)</i>",
-    `🆔 ID: <code>${escapeTelegramHtml(details.channelId || "?")}</code>`,
-    `🕐 Thời gian: ${formatVietnamTime()}`,
-    `📌 Cách phát hiện: ${escapeTelegramHtml(
-      AUTH_LOGOUT_REASON_LABELS[details.reason] ||
-        AUTH_LOGOUT_REASON_LABELS.unknown,
-    )}`,
-  ];
-
-  if (details.signInUrl) {
-    const short =
-      details.signInUrl.length > 120
-        ? `${details.signInUrl.slice(0, 117)}…`
-        : details.signInUrl;
-    lines.push(`🔗 URL: <code>${escapeTelegramHtml(short)}</code>`);
-  }
-
-  appendChannelSection(lines, details.activeChannels);
-  appendOrderSection(lines, details.affectedOrders);
-
-  lines.push("");
-  lines.push(
-    "<i>Đăng nhập lại Gmail trên tab Studio để tiếp tục đồng bộ realtime.</i>",
-  );
-
-  return lines.join("\n");
-}
-
 function buildServerRecoveryAlertText(apiLabel, details = {}) {
   const lines = [
     details.isTest
@@ -253,72 +204,6 @@ function buildServerRecoveryAlertText(apiLabel, details = {}) {
   if (details.isTest) {
     lines.push("", "<i>Tin test phục hồi.</i>");
   }
-
-  return lines.join("\n");
-}
-
-function buildChannelTabClosedAlertText(details = {}) {
-  const { resolveChannelLabel } = getChannelNameUtils();
-  const channelLabel = resolveChannelLabel(
-    details.channelName,
-    details.channelId,
-  );
-  const lines = [
-    "📴 <b>[YT Extension] Tab kênh Studio đã đóng</b>",
-    "",
-    channelLabel
-      ? `📺 Kênh: ${escapeTelegramHtml(channelLabel)}`
-      : "📺 Kênh: <i>(chưa lấy được tên kênh)</i>",
-    `🆔 Channel ID: <code>${escapeTelegramHtml(details.channelId || "?")}</code>`,
-    `🕐 Thời gian: ${formatVietnamTime()}`,
-  ];
-
-  if (details.affectedOrders && details.affectedOrders.length > 0) {
-    appendOrderSection(lines, details.affectedOrders);
-  }
-
-  lines.push(
-    "",
-    "<i>Đồng bộ realtime đã dừng cho kênh này. Mở lại tab Studio Analytics để tiếp tục.</i>",
-  );
-
-  return lines.join("\n");
-}
-
-function buildVideoDetailTabClosedAlertText(details = {}) {
-  const { resolveChannelLabel } = getChannelNameUtils();
-  const channelLabel = resolveChannelLabel(
-    details.channelName,
-    details.channelId,
-  );
-  const lines = [
-    "⚠️ <b>[YT Extension] Tab chi tiết video đã đóng</b>",
-    "",
-    channelLabel
-      ? `📺 Kênh: ${escapeTelegramHtml(channelLabel)}`
-      : "📺 Kênh: <i>(chưa lấy được tên kênh)</i>",
-    `🆔 Channel ID: <code>${escapeTelegramHtml(details.channelId || "?")}</code>`,
-  ];
-
-  if (details.videoId) {
-    lines.push(
-      `🎬 Video ID: <code>${escapeTelegramHtml(details.videoId)}</code>`,
-    );
-  }
-  if (details.videoTitle && details.videoTitle !== "Untitled Video") {
-    lines.push(`📌 Tiêu đề: ${escapeTelegramHtml(details.videoTitle)}`);
-  }
-
-  lines.push(`🕐 Thời gian: ${formatVietnamTime()}`);
-
-  if (details.affectedOrders && details.affectedOrders.length > 0) {
-    appendOrderSection(lines, details.affectedOrders);
-  }
-
-  lines.push(
-    "",
-    "<i>Video này sẽ không được cập nhật view cho đến khi mở lại tab chi tiết.</i>",
-  );
 
   return lines.join("\n");
 }
@@ -389,10 +274,6 @@ const TelegramAlertFormat = {
   buildAffectedOrdersFromPayload,
   buildServerFailureAlertText,
   buildServerRecoveryAlertText,
-  buildAuthLogoutAlertText,
-  buildChannelTabClosedAlertText,
-  buildVideoDetailTabClosedAlertText,
-  AUTH_LOGOUT_REASON_LABELS,
   getSampleAlertContext,
   MAX_CHANNELS_IN_ALERT,
   MAX_ORDERS_IN_ALERT,
