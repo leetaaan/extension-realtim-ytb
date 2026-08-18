@@ -190,7 +190,8 @@ Emoji (`🚨`, `📡`, `✅`…) là UTF-8 — gửi nguyên trong JSON, Telegra
 |---|---|---|
 | Server lỗi | API A/B chuyển ok → error | HTTP: 3 phút; app error: 90 giây |
 | Server phục hồi | error → ok | 3 phút / API |
-| Gmail logout | *(tắt mặc định)* | — |
+| Gmail logout / nhập lại PW | Studio redirect login hoặc challenge password | 5–10 phút / kênh |
+| Studio Something went wrong | UI Studio báo lỗi | 1 lần / episode (hết khi UI recovered hoặc đổi video/kênh) |
 
 Template message nằm trong `telegram-alert-format.js`.
 

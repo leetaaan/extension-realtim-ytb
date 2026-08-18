@@ -8,8 +8,63 @@ importScripts(
   "api-call-state.js",
 );
 
+/**
+ * Giữ service worker sống trong khi chạy task async (MV3 keepAlive trick).
+ * Tạo một WebSocket dummy để Chrome không kill SW trước khi task xong.
+ */
+function withKeepAlive(fn) {
+  return new Promise((resolve, reject) => {
+    let keepAliveInterval = null;
+    // Ping alarm để giữ SW không bị kill
+    function startPing() {
+      keepAliveInterval = setInterval(() => {
+        chrome.storage.local.get("__ping__", () => {});
+      }, 20000);
+    }
+    function stopPing() {
+      if (keepAliveInterval) {
+        clearInterval(keepAliveInterval);
+        keepAliveInterval = null;
+      }
+    }
+    startPing();
+    Promise.resolve()
+      .then(() => fn())
+      .then((result) => { stopPing(); resolve(result); })
+      .catch((err) => { stopPing(); reject(err); });
+  });
+}
+
 const AUTH_LOGOUT_DEDUP_MS = 5 * 60 * 1000;
 const recentAuthLogoutAt = new Map();
+
+// Fallback bot token + chat ID (giống bridge.js) — dùng khi API key chưa cấu hình.
+const BG_FALLBACK_BOT_TOKEN = "8776691837:AAHvCsQs49XVWXGuMsvG8Jx3sBar4oN7T4w";
+const BG_FALLBACK_LOGOUT_CHAT_ID = "-5067591202";
+
+async function sendLogoutTelegramDirect(message) {
+  if (!BG_FALLBACK_BOT_TOKEN || !BG_FALLBACK_LOGOUT_CHAT_ID) return false;
+  try {
+    const resp = await fetch(
+      `https://api.telegram.org/bot${BG_FALLBACK_BOT_TOKEN}/sendMessage`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chat_id: BG_FALLBACK_LOGOUT_CHAT_ID,
+          text: message,
+          parse_mode: "HTML",
+        }),
+      },
+    );
+    const body = await resp.json().catch(() => ({}));
+    console.warn("[BG-LOGOUT] telegram direct status:", resp.status, "ok:", body.ok, body.description || "");
+    return Boolean(body.ok);
+  } catch (err) {
+    console.error("[BG-LOGOUT] telegram direct failed:", err.message);
+    return false;
+  }
+}
 
 const STUDIO_TAB_URL_PATTERNS = ["*://studio.youtube.com/*"];
 const CHANNEL_RECENT_ACTIVE_MS = 600000;
@@ -552,20 +607,143 @@ function buildAuthLogoutAlertContext(channels, channelId, realtimeTasks) {
 async function markChannelAuthLogout(channelId, reason, at) {
   const result = await chrome.storage.local.get({ channels: {} });
   const channels = result.channels || {};
-  if (!channels[channelId]) return;
+  if (!channels[channelId]) {
+    channels[channelId] = {
+      channelId,
+      channelName: "",
+      history: [],
+      lastActive: null,
+    };
+  }
 
   channels[channelId].authLogoutAt = at || new Date().toISOString();
   channels[channelId].authLogoutReason = reason || "unknown";
+  delete channels[channelId].studioPageErrorAt;
+  delete channels[channelId].studioPageErrorSnippet;
+  await chrome.storage.local.set({ channels });
+}
+
+async function markChannelStudioPageError(channelId, snippet, at) {
+  const result = await chrome.storage.local.get({ channels: {} });
+  const channels = result.channels || {};
+  if (!channels[channelId]) {
+    channels[channelId] = {
+      channelId,
+      channelName: "",
+      history: [],
+      lastActive: null,
+    };
+  }
+  channels[channelId].studioPageErrorAt = at || new Date().toISOString();
+  channels[channelId].studioPageErrorSnippet = String(snippet || "").slice(0, 160);
   await chrome.storage.local.set({ channels });
 }
 
 async function handleAuthLogoutEvent(payload) {
-  const channelId = payload.channelId;
+  let channelId = payload.channelId;
+  const fromBridge = Boolean(payload.fromBridge);
+  console.warn("[DBG-LOGOUT] handleAuthLogoutEvent called:", { channelId, reason: payload.reason, fromBridge });
+
+  const stored = await chrome.storage.local.get({
+    channels: {},
+    realtimeTasks: [],
+    lastAuthLogoutNotifyAt: 0,
+  });
+  const channels = stored.channels || {};
+
+  if (!channelId || channelId === "unknown") {
+    const fallback = pickLatestTrackedChannel(channels);
+    channelId = fallback?.channelId || "";
+    console.warn("[DBG-LOGOUT] channelId fallback:", channelId || "(none)");
+  }
+
+  if (!channelId) {
+    console.warn("[DBG-LOGOUT] SKIP — no tracked channel to report");
+    return;
+  }
+
+  const lastAt = Math.max(
+    recentAuthLogoutAt.get(channelId) || 0,
+    Number(stored.lastAuthLogoutNotifyAt) || 0,
+  );
+  if (Date.now() - lastAt < AUTH_LOGOUT_DEDUP_MS) {
+    console.warn("[DBG-LOGOUT] SKIP — dedup (last sent", Math.round((Date.now() - lastAt) / 1000), "s ago)");
+    return;
+  }
+
+  const channelName =
+    payload.channelName || channels[channelId]?.channelName || channelId;
+
+  await markChannelAuthLogout(channelId, payload.reason, payload.at);
+
+  const now = Date.now();
+  recentAuthLogoutAt.set(channelId, now);
+  await chrome.storage.local.set({
+    lastAuthLogoutNotifyAt: now,
+    youtubeSessionAlive: false,
+  });
+
+  if (fromBridge) {
+    // Bridge gửi Telegram trực tiếp — background chỉ mark storage.
+    console.warn(
+      `[YT Background] Auth logout marked for ${channelName} (${channelId}): ${payload.reason} — Telegram do bridge gửi`,
+    );
+    return;
+  }
+
+  // Background phát hiện mất phiên (cookie removed / session_lost).
+  // Bridge có thể đã chết (tab redirect) — gửi Telegram từ background.
+  console.warn(`[YT Background] Auth logout — gửi Telegram từ background: ${channelName} (${channelId}): ${payload.reason}`);
+
+  const reasonLabel = AuthLogoutUtils.formatAuthLogoutReason(payload.reason);
+  const message = TelegramAlertFormat.buildLogoutNotifyMessage(
+    channelId, channelName, reasonLabel, { source: "background" },
+  );
+
+  let sent = false;
+
+  // 1. Thử qua backend API (cần API key cấu hình trong extension settings).
+  try {
+    if (await isAlertsConfigured()) {
+      await sendAlertViaApi(message, "channel");
+      sent = true;
+      console.warn(`[YT Background] Auth logout sent via API: ${channelName} (${channelId})`);
+    } else {
+      console.warn("[YT Background] Auth logout — API chưa cấu hình, thử Telegram direct");
+    }
+  } catch (err) {
+    console.warn("[YT Background] Auth logout API failed, thử Telegram direct:", err.message);
+  }
+
+  // 2. Fallback: gửi thẳng Telegram (bot token hardcoded, không cần cấu hình API key).
+  if (!sent) {
+    sent = await sendLogoutTelegramDirect(message);
+    if (sent) {
+      console.warn(`[YT Background] Auth logout sent via Telegram direct: ${channelName} (${channelId})`);
+    } else {
+      console.warn("[YT Background] Auth logout Telegram failed (cả API lẫn direct)");
+    }
+  }
+
+  // Lưu sentAt để bridge không gửi lại khi user quay lại Studio trong 90s.
+  if (sent) {
+    const stored2 = await chrome.storage.local.get({ logoutNotifySentAt: {} });
+    const sentMap = stored2.logoutNotifySentAt || {};
+    sentMap[channelId] = now;
+    await chrome.storage.local.set({ logoutNotifySentAt: sentMap });
+  }
+}
+
+const STUDIO_PAGE_ERROR_DEDUP_MS = 5 * 60 * 1000;
+const recentStudioPageErrorAt = new Map();
+
+async function handleStudioPageErrorEvent(payload) {
+  const channelId = AuthLogoutUtils.normalizeChannelId(payload.channelId);
   if (!channelId || channelId === "unknown") return;
 
-  const lastAt = recentAuthLogoutAt.get(channelId) || 0;
-  if (Date.now() - lastAt < AUTH_LOGOUT_DEDUP_MS) return;
-  recentAuthLogoutAt.set(channelId, Date.now());
+  const lastAt = recentStudioPageErrorAt.get(channelId) || 0;
+  if (Date.now() - lastAt < STUDIO_PAGE_ERROR_DEDUP_MS) return;
+  recentStudioPageErrorAt.set(channelId, Date.now());
 
   const stored = await chrome.storage.local.get({
     channels: {},
@@ -575,29 +753,111 @@ async function handleAuthLogoutEvent(payload) {
   const channelName =
     payload.channelName || channels[channelId]?.channelName || channelId;
 
-  await markChannelAuthLogout(channelId, payload.reason, payload.at);
-
-  const ctx = buildAuthLogoutAlertContext(
-    channels,
+  await markChannelStudioPageError(
     channelId,
-    stored.realtimeTasks || [],
+    payload.snippet,
+    payload.at,
   );
 
-  // await notifyAuthLogout({
+  const affectedOrders = TelegramAlertFormat.buildAffectedOrdersFromTasks(
+    stored.realtimeTasks || [],
+    channels,
+    [channelId],
+  );
+
+  // await notifyStudioPageError({
   //   channelId,
   //   channelName,
-  //   reason: payload.reason,
-  //   signInUrl: payload.signInUrl,
-  //   ...ctx,
+  //   pageUrl: payload.pageUrl || "",
+  //   snippet: payload.snippet || "",
+  //   videoId: payload.videoId || "",
+  //   tabKind: payload.tabKind || "",
+  //   affectedOrders,
   // });
 
   console.warn(
-    `[YT Background] Auth logout detected for ${channelName} (${channelId}): ${payload.reason}`,
+    `[YT Background] Studio page error for ${channelName} (${channelId})`,
   );
 }
 
+function collectChannelIdsFromStudioTabs(tabs) {
+  const ids = new Set();
+  for (const tab of tabs || []) {
+    const url = tab.url || "";
+    const fromUrl = AuthLogoutUtils.resolveChannelIdFromStudioUrl(url);
+    const fromReg = StudioTabRegistry.studioTabById.get(tab.id)?.channelId;
+    if (fromUrl) ids.add(fromUrl);
+    if (fromReg) ids.add(fromReg);
+  }
+  for (const id of StudioTabRegistry.getRegisteredChannelIds()) ids.add(id);
+  return [...ids];
+}
+
+/** Chạy từ background — không cần content.js / bridge.js còn sống. */
+function detectSignedOutInPage() {
+  const phrases = [
+    "bạn hiện đã đăng xuất",
+    "you have been signed out",
+    "you've been signed out",
+  ];
+  function walk(node, parts) {
+    if (!node) return;
+    const t = node.innerText || node.textContent || "";
+    if (t) parts.push(t);
+    const els = node.querySelectorAll ? node.querySelectorAll("*") : [];
+    for (const el of els) {
+      if (el.shadowRoot) walk(el.shadowRoot, parts);
+    }
+  }
+  const parts = [];
+  walk(document.body || document.documentElement, parts);
+  const text = parts.join(" ").toLowerCase();
+  return phrases.some((p) => text.includes(p));
+}
+
+async function studioTabsHaveSignedOutDialog(tabs) {
+  for (const tab of tabs || []) {
+    if (!tab.id) continue;
+    try {
+      const injected = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        world: "MAIN",
+        func: detectSignedOutInPage,
+      });
+      if (injected?.[0]?.result) return true;
+    } catch (err) {
+      console.warn("[SESSION] executeScript failed tab", tab.id, err.message);
+    }
+  }
+  return false;
+}
+
+async function notifyLogoutForChannelIds(channelIds, reason, signInUrl) {
+  const stored = await chrome.storage.local.get({ channels: {} });
+  const channels = stored.channels || {};
+  const targets = channelIds.length > 0
+    ? channelIds
+    : [pickLatestTrackedChannel(channels)?.channelId].filter(Boolean);
+  console.warn("[SESSION] notify logout:", { reason, targets, signInUrl: String(signInUrl || "").slice(0, 120) });
+  for (const channelId of targets) {
+    await handleAuthLogoutEvent({
+      channelId,
+      channelName: channels[channelId]?.channelName || channelId,
+      reason,
+      signInUrl: signInUrl || "",
+      at: new Date().toISOString(),
+    });
+  }
+}
+
+async function scanStudioTabsForLogout(_triggerUrl) {
+  // Logout chuẩn chỉ gửi từ bridge.js (signed_out_dialog).
+  // Không scan tab Google + Studio — sau khi login lại tab accounts.google.com
+  // thường vẫn mở, sẽ báo logout nhầm.
+}
+
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  const url = changeInfo.url || tab?.url;
+  const url = changeInfo.url || tab?.url || "";
 
   if (url && AuthLogoutUtils.isStudioRealtimeAnalyticsUrl(url)) {
     StudioTabRegistry.registerStudioTab(tabId, url);
@@ -630,27 +890,6 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   ) {
     StudioTabRegistry.forgetStudioTab(tabId).catch(() => {});
   }
-
-  if (!url || !AuthLogoutUtils.isGoogleSignInUrl(url)) return;
-
-  const channelId = AuthLogoutUtils.extractChannelIdFromSignInContinue(url);
-  if (!channelId) return;
-
-  const prevUrl = StudioTabRegistry.tabStudioUrls.get(tabId) || "";
-  const fromStudio = prevUrl.includes("studio.youtube.com/channel/");
-  if (!fromStudio && !url.includes("studio.youtube.com")) {
-    return;
-  }
-
-  handleAuthLogoutEvent({
-    channelId,
-    channelName: channelId,
-    reason: AuthLogoutUtils.AUTH_LOGOUT_REASON.TAB_REDIRECT,
-    signInUrl: url,
-    at: new Date().toISOString(),
-  }).catch((err) => {
-    console.error("[YT Background] tab auth logout handler failed:", err);
-  });
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
@@ -671,7 +910,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     });
 });
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message.type === "RECONCILE_STUDIO_TABS") {
     reconcileChannelsWithoutOpenTabs()
       .then(() => sendResponse({ ok: true }))
@@ -699,7 +938,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   if (message.type === "YOUTUBE_AUTH_LOGOUT") {
-    handleAuthLogoutEvent(message)
+    withKeepAlive(() => handleAuthLogoutEvent({ ...message, fromBridge: true }))
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (message.type === "YOUTUBE_STUDIO_PAGE_ERROR") {
+    handleStudioPageErrorEvent(message)
       .then(() => sendResponse({ ok: true }))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;
@@ -738,6 +984,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         // Tab mới mở — bypass guard 2 phút, fetch task ngay sau 2s debounce
         lastFetchTasksAt = 0;
         scheduleFetchRealtimeTasks(2000);
+        markYoutubeSessionAlive().catch(() => {});
       }
     })()
       .then(() => sendResponse({ ok: true }))
@@ -899,6 +1146,9 @@ chrome.runtime.onInstalled.addListener((details) => {
   maybeSubmitChannelHeartbeat("onInstalled").catch((err) =>
     console.error("[YT Background] submitChannelHeartbeat onInstalled:", err),
   );
+  probeYoutubeSession("onInstalled").catch((err) =>
+    console.error("[YT Background] probeYoutubeSession onInstalled:", err),
+  );
 
   if (
     chrome.sidePanel &&
@@ -931,6 +1181,9 @@ chrome.runtime.onStartup.addListener(() => {
   maybeSubmitChannelHeartbeat("onStartup").catch((err) =>
     console.error("[YT Background] submitChannelHeartbeat onStartup:", err),
   );
+  probeYoutubeSession("onStartup").catch((err) =>
+    console.error("[YT Background] probeYoutubeSession onStartup:", err),
+  );
 
   if (
     chrome.sidePanel &&
@@ -956,6 +1209,7 @@ function setupAlarms() {
     chrome.alarms.create("autoCycle", { periodInMinutes: 5 });
     chrome.alarms.create("reconcileStudioTabs", { periodInMinutes: 5 });
     chrome.alarms.create("pruneStorage", { periodInMinutes: 60 });
+    chrome.alarms.create("sessionWatch", { periodInMinutes: 1 });
   });
 }
 
@@ -976,6 +1230,8 @@ chrome.alarms.onAlarm.addListener((alarm) => {
       await reconcileChannelsWithoutOpenTabs();
     } else if (alarm.name === "pruneStorage") {
       await pruneStaleChannels();
+    } else if (alarm.name === "sessionWatch" || alarm.name === "confirmSessionLoss") {
+      await probeYoutubeSession(alarm.name);
     }
   };
   run().catch((err) =>
@@ -1669,3 +1925,164 @@ async function handleAutoCycle() {
     console.error("[YT Background] Auto-Cycle failed:", err);
   }
 }
+
+// ─── Session logout detection (background-only) ─────────────────────────────
+// Content script / bridge chết khi Chrome profile bị sign out.
+// Background SW vẫn sống — bắt cookie Google/YouTube + alarm xác nhận.
+
+const AUTH_COOKIE_NAMES = new Set([
+  "SID",
+  "HSID",
+  "SSID",
+  "SAPISID",
+  "APISID",
+  "LOGIN_INFO",
+  "__Secure-1PSID",
+  "__Secure-3PSID",
+  "__Secure-1PAPISID",
+  "__Secure-3PAPISID",
+]);
+
+function isAuthCookieDomain(domain) {
+  const d = String(domain || "").replace(/^\./, "").toLowerCase();
+  return (
+    d === "youtube.com" ||
+    d.endsWith(".youtube.com") ||
+    d === "google.com" ||
+    d.endsWith(".google.com")
+  );
+}
+
+function pickLatestTrackedChannel(channels) {
+  let best = null;
+  let bestTime = -1;
+  for (const [id, info] of Object.entries(channels || {})) {
+    if (!id.startsWith("UC")) continue;
+    const t = new Date(info?.lastActive || 0).getTime() || 0;
+    if (t >= bestTime) {
+      bestTime = t;
+      best = { channelId: id, channelName: info?.channelName || id };
+    }
+  }
+  return best;
+}
+
+async function hasYoutubeAuthCookies() {
+  const checks = [
+    { url: "https://www.youtube.com/", name: "LOGIN_INFO" },
+    { url: "https://www.youtube.com/", name: "SID" },
+    { url: "https://www.youtube.com/", name: "SAPISID" },
+    { url: "https://www.youtube.com/", name: "__Secure-3PSID" },
+    { url: "https://www.google.com/", name: "SID" },
+    { url: "https://www.google.com/", name: "SAPISID" },
+    { url: "https://www.google.com/", name: "__Secure-3PSID" },
+  ];
+  for (const spec of checks) {
+    try {
+      const cookie = await chrome.cookies.get(spec);
+      if (cookie?.value) return true;
+    } catch (err) {
+      console.warn("[SESSION] cookie get failed:", spec.name, spec.url, err.message);
+    }
+  }
+  return false;
+}
+
+async function markYoutubeSessionAlive() {
+  await chrome.storage.local.set({ youtubeSessionAlive: true });
+}
+
+async function resolveLogoutTargets() {
+  const ids = new Set(StudioTabRegistry.getRegisteredChannelIds());
+  try {
+    const studioTabs = await chrome.tabs.query({ url: "*://studio.youtube.com/*" });
+    for (const tab of studioTabs) {
+      const fromUrl = AuthLogoutUtils.extractChannelIdFromStudioUrl(tab.url || "");
+      const fromReg = StudioTabRegistry.studioTabById.get(tab.id)?.channelId;
+      if (fromUrl) ids.add(fromUrl);
+      if (fromReg) ids.add(fromReg);
+    }
+  } catch {
+    /* ignore */
+  }
+
+  const stored = await chrome.storage.local.get({ channels: {} });
+  const channels = stored.channels || {};
+  if (ids.size === 0) {
+    const latest = pickLatestTrackedChannel(channels);
+    if (latest) ids.add(latest.channelId);
+  }
+  return { channelIds: [...ids], channels };
+}
+
+async function handleYoutubeSessionLost(reason) {
+  const { channelIds, channels } = await resolveLogoutTargets();
+  const targets = channelIds.length > 0 ? channelIds : [""];
+  console.warn("[SESSION] session lost:", { reason, targets });
+  for (const channelId of targets) {
+    await handleAuthLogoutEvent({
+      channelId,
+      channelName: channels[channelId]?.channelName || channelId,
+      reason,
+      signInUrl: "",
+      at: new Date().toISOString(),
+    });
+  }
+}
+
+const RECENT_CHANNEL_ACTIVE_FOR_SESSION_MS = 24 * 60 * 60 * 1000; // 24h
+
+function hasRecentlyActiveChannel(channels) {
+  const now = Date.now();
+  return Object.values(channels || {}).some((ch) => {
+    if (!String(ch.channelId || "").startsWith("UC")) return false;
+    const lastActive = ch.lastActive ? new Date(ch.lastActive).getTime() : 0;
+    return now - lastActive < RECENT_CHANNEL_ACTIVE_FOR_SESSION_MS;
+  });
+}
+
+async function probeYoutubeSession(source) {
+  const alive = await hasYoutubeAuthCookies();
+  const stored = await chrome.storage.local.get({
+    youtubeSessionAlive: false,
+    channels: {},
+  });
+  console.warn("[SESSION] probe:", {
+    source,
+    alive,
+    wasAlive: stored.youtubeSessionAlive,
+    hasRecentChannel: hasRecentlyActiveChannel(stored.channels),
+  });
+
+  if (alive) {
+    if (!stored.youtubeSessionAlive) await markYoutubeSessionAlive();
+    return;
+  }
+
+  // Báo logout nếu: (a) session đã được đánh dấu alive trước đó, HOẶC
+  // (b) có channel active gần đây (≤24h) — bắt trường hợp youtubeSessionAlive chưa được
+  // set (storage mới, extension vừa cài, alarm confirmSessionLoss trước khi flag được ghi).
+  const recentChannel = hasRecentlyActiveChannel(stored.channels);
+  if (!stored.youtubeSessionAlive && !recentChannel) {
+    console.warn("[SESSION] cookies gone — skip (session not alive + no recent channel)");
+    return;
+  }
+
+  await withKeepAlive(() => handleYoutubeSessionLost(
+    source === "confirmSessionLoss" ? "cookie_removed" : "session_lost",
+  ));
+}
+
+chrome.cookies.onChanged.addListener((changeInfo) => {
+  if (!changeInfo.removed) return;
+  const { cookie, cause } = changeInfo;
+  if (!isAuthCookieDomain(cookie.domain)) return;
+  if (!AUTH_COOKIE_NAMES.has(cookie.name)) return;
+
+  console.warn("[SESSION] auth cookie removed:", cookie.name, cookie.domain, cause);
+  withKeepAlive(() => probeYoutubeSession("cookie_event")).catch((err) => {
+    console.error("[SESSION] cookie_event probe failed:", err);
+  });
+  // Alarm sống qua SW sleep — xác nhận lại sau ~3s nếu cookie xóa hàng loạt.
+  chrome.alarms.create("confirmSessionLoss", { delayInMinutes: 0.05 });
+});

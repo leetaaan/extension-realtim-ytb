@@ -208,6 +208,70 @@ function buildServerRecoveryAlertText(apiLabel, details = {}) {
   return lines.join("\n");
 }
 
+function buildStudioPageErrorAlertText(details = {}) {
+  const isVideo = details.tabKind === "video" || details.videoId;
+  const lines = [
+    isVideo
+      ? "💥 <b>[YT Extension] Studio VIDEO — Something went wrong</b>"
+      : "💥 <b>[YT Extension] Studio CHANNEL — Something went wrong</b>",
+    "",
+    `🕐 Thời gian: ${formatVietnamTime()}`,
+    `📺 Kênh: ${escapeTelegramHtml(details.channelName || details.channelId || "?")}`,
+    `🆔 Channel ID: <code>${escapeTelegramHtml(details.channelId || "?")}</code>`,
+  ];
+
+  if (details.videoId) {
+    lines.push(
+      `🎬 Video ID: <code>${escapeTelegramHtml(details.videoId)}</code>`,
+    );
+  }
+  lines.push(
+    `📑 Tab: ${isVideo ? "Video analytics" : "Channel analytics"}`,
+  );
+
+  if (details.pageUrl) {
+    lines.push(
+      `🔗 URL: <code>${escapeTelegramHtml(String(details.pageUrl).slice(0, 180))}</code>`,
+    );
+  }
+  if (details.snippet) {
+    lines.push(
+      `📝 Chi tiết: ${escapeTelegramHtml(String(details.snippet).slice(0, 160))}`,
+    );
+  }
+
+  appendOrderSection(lines, details.affectedOrders);
+
+  lines.push("");
+  lines.push(
+    isVideo
+      ? "<i>Tab analytics video đang lỗi UI (không phải đóng tab channel). Reload/Retry tab video nếu cần sync video.</i>"
+      : "<i>Tab Studio channel đang lỗi UI — reload trang hoặc mở lại analytics để tiếp tục sync.</i>",
+  );
+
+  return lines.join("\n");
+}
+
+function buildLogoutNotifyMessage(channelId, channelName, reason, options = {}) {
+  const name =
+    channelName && channelName !== channelId
+      ? escapeTelegramHtml(String(channelName))
+      : escapeTelegramHtml(String(channelId || "?"));
+  const time = formatVietnamTime();
+
+  const lines = [
+    "🔐 <b>[YT Extension] Studio logout / cần đăng nhập lại</b>",
+    "",
+    `🕐 Thời gian: ${time}`,
+    `📺 Kênh: ${name}`,
+    `🆔 Channel ID: <code>${escapeTelegramHtml(String(channelId || "?"))}</code>`,
+    `⚠️ Lý do: ${escapeTelegramHtml(String(reason || "unknown"))}`,
+    "",
+  ];
+
+  return lines.join("\n");
+}
+
 /** Sample data for Node test script (same shape as chrome.storage). */
 function getSampleAlertContext() {
   const channels = {
@@ -274,6 +338,8 @@ const TelegramAlertFormat = {
   buildAffectedOrdersFromPayload,
   buildServerFailureAlertText,
   buildServerRecoveryAlertText,
+  buildStudioPageErrorAlertText,
+  buildLogoutNotifyMessage,
   getSampleAlertContext,
   MAX_CHANNELS_IN_ALERT,
   MAX_ORDERS_IN_ALERT,

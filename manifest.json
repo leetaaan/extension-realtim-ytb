@@ -1,12 +1,15 @@
 {
   "manifest_version": 3,
   "name": "YT Studio Realtime Tracker",
-  "version": "1.6.1",
+  "version": "1.8.3",
   "description": "Đồng bộ view realtime từ YouTube Studio Analytics lên server seeding và cảnh báo Telegram khi lỗi hoặc mất tab.",
-  "permissions": ["storage", "alarms", "sidePanel", "tabs"],
+  "permissions": ["storage", "alarms", "sidePanel", "tabs", "cookies", "scripting"],
   "host_permissions": [
     "https://studio.youtube.com/*",
+    "https://*.youtube.com/*",
+    "https://*.google.com/*",
     "https://accounts.google.com/*",
+    "https://api.telegram.org/*",
     "https://staging.mksoft.io:8887/*",
     "https://staging.simpletech.group:8887/*",
     "https://seeding-api.gmasocial.net/*"
@@ -39,7 +42,7 @@
     },
     {
       "matches": ["https://studio.youtube.com/*"],
-      "js": ["bridge.js"],
+      "js": ["auth-logout-utils.js", "bridge.js"],
       "run_at": "document_start",
       "world": "ISOLATED"
     }

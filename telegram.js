@@ -75,14 +75,12 @@ async function isAlertsConfigured() {
 
 
 /**
-
- * POST { message } tới backend — backend relay lên Telegram.
-
+ * POST { message, type } tới backend — backend relay lên Telegram.
+ * type: "channel" | "video" | "" (empty = default group).
  * getApiConfig() định nghĩa trong background.js (cùng service worker).
-
  */
 
-async function sendAlertViaApi(message) {
+async function sendAlertViaApi(message, notifyType = "") {
 
   if (typeof getApiConfig !== "function") {
 
@@ -104,6 +102,9 @@ async function sendAlertViaApi(message) {
 
   const url = `${apiBase}${REALTIME_NOTIFY_PATH}`;
 
+  const requestBody = { message };
+  if (notifyType) requestBody.type = notifyType;
+
   const response = await fetch(url, {
 
     method: "POST",
@@ -116,7 +117,7 @@ async function sendAlertViaApi(message) {
 
     },
 
-    body: JSON.stringify({ message }),
+    body: JSON.stringify(requestBody),
 
   });
 
@@ -374,7 +375,7 @@ async function notifyServerFailureImpl(apiLabel, details = {}) {
 
     console.warn("[YT Alert] Gửi lỗi API server:", apiLabel, details.message);
 
-    await sendAlertViaApi(text);
+    await sendAlertViaApi(text, "");
 
 
 
@@ -536,7 +537,7 @@ async function notifyServerRecovered(apiLabel, details = {}) {
 
     console.warn("[YT Alert] Gửi phục hồi API server:", apiLabel);
 
-    await sendAlertViaApi(text);
+    await sendAlertViaApi(text, "");
 
 
 
@@ -642,6 +643,35 @@ async function sendTelegramTestMessage() {
 
   await sendAlertViaApi(text);
 
+}
+
+/** Gửi cảnh báo khi Studio hiện Something went wrong. */
+async function notifyStudioPageError(details = {}) {
+  try {
+    const settings = await getAlertSettings();
+    if (!settings.telegramAlertsEnabled || !(await isAlertsConfigured())) {
+      console.warn("[YT Alert] Bỏ qua studio page error — alerts tắt hoặc thiếu API config");
+      return;
+    }
+
+    const channelId = String(details.channelId || "unknown");
+    const notifyType =
+      details.tabKind === "video" || details.videoId ? "video" : "channel";
+    const alertKey = hashAlertKey(`studio_error_${channelId}_${notifyType}`);
+    const cooldown =
+      Number(settings.telegramAlertCooldownMs) || DEFAULT_ALERT_COOLDOWN_MS;
+    if (await isAlertThrottled(alertKey, cooldown)) {
+      console.warn("[YT Alert] Throttled — bỏ qua studio page error:", channelId);
+      return;
+    }
+    await markAlertSent(alertKey);
+
+    const text = TelegramAlertFormat.buildStudioPageErrorAlertText(details);
+    await sendAlertViaApi(text, notifyType);
+    console.warn("[YT Alert] Đã gửi studio page error:", channelId, notifyType);
+  } catch (err) {
+    console.error("[YT Alert] Failed to send studio page error alert:", err);
+  }
 }
 
 

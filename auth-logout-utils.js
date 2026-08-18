@@ -136,16 +136,21 @@
     if (!url) return false;
     try {
       const u = new URL(url);
+      const path = (u.pathname || "").toLowerCase();
       if (SIGN_IN_HOST_RE.test(u.hostname)) {
         return (
-          u.pathname.includes("/signin") ||
+          path.includes("/signin") ||
+          path.includes("/challenge") ||
+          path.includes("/accountchooser") ||
+          path.includes("/servicelogin") ||
+          path.includes("/v3/signin") ||
           u.searchParams.has("continue") ||
           u.searchParams.get("service") === "youtube"
         );
       }
       if (YOUTUBE_SIGN_IN_HOST_RE.test(u.hostname)) {
         return (
-          u.pathname.includes("/signin") &&
+          path.includes("/signin") &&
           (u.searchParams.has("next") ||
             u.searchParams.has("action_handle_signin"))
         );
@@ -154,6 +159,56 @@
     } catch {
       return false;
     }
+  }
+
+  /** UI Studio báo lỗi — khớp "Oops, something went wrong." + Retry (Advanced mode). */
+  function isStudioSomethingWentWrongText(text) {
+    const t = String(text || "").toLowerCase();
+    if (!t) return false;
+    const hasOopsWrong =
+      t.includes("oops, something went wrong") ||
+      t.includes("oops something went wrong") ||
+      t.includes("something went wrong");
+    const hasRetry = t.includes("retry") || t.includes("thử lại") || t.includes("thu lai");
+    if (hasOopsWrong) return true;
+    return (
+      t.includes("đã xảy ra lỗi") ||
+      t.includes("da xay ra loi") ||
+      t.includes("có lỗi xảy ra") ||
+      t.includes("co loi xay ra") ||
+      t.includes("an error occurred") ||
+      (t.includes("try again later") && hasRetry) ||
+      t.includes("thử lại sau") ||
+      t.includes("thu lai sau")
+    );
+  }
+
+  function isPasswordChallengeText(text) {
+    const t = String(text || "").toLowerCase();
+    if (!t) return false;
+    return (
+      t.includes("enter your password") ||
+      t.includes("nhập mật khẩu") ||
+      t.includes("nhap mat khau") ||
+      t.includes("confirm it's you") ||
+      t.includes("xác nhận đó là bạn") ||
+      t.includes("verify it's you") ||
+      t.includes("to continue, first verify")
+    );
+  }
+
+  /**
+   * Detect dialog overlay "Bạn hiện đã đăng xuất" / "You have been signed out"
+   * xuất hiện ngay trên trang Studio mà không redirect URL.
+   */
+  function isSignedOutDialogText(text) {
+    const t = String(text || "").toLowerCase();
+    if (!t) return false;
+    return (
+      t.includes("bạn hiện đã đăng xuất") ||
+      t.includes("you have been signed out") ||
+      t.includes("you've been signed out")
+    );
   }
 
   function extractChannelIdFromSignInContinue(url) {
@@ -197,7 +252,37 @@
     PAGE_REDIRECT: "page_redirect",
     API_UNAUTHORIZED: "api_unauthorized",
     SIGN_IN_DOM: "sign_in_dom",
+    PASSWORD_CHALLENGE: "password_challenge",
+    SIGNED_OUT_DIALOG: "signed_out_dialog",
+    COOKIE_REMOVED: "cookie_removed",
+    SESSION_LOST: "session_lost",
   };
+
+  const AUTH_LOGOUT_REASON_LABEL = {
+    [AUTH_LOGOUT_REASON.TAB_REDIRECT]:
+      "Tab Studio bị chuyển sang trang đăng nhập Google",
+    [AUTH_LOGOUT_REASON.PAGE_REDIRECT]:
+      "Trang Studio chuyển hướng sang đăng nhập Google",
+    [AUTH_LOGOUT_REASON.API_UNAUTHORIZED]:
+      "API YouTube trả về chưa xác thực",
+    [AUTH_LOGOUT_REASON.SIGN_IN_DOM]:
+      "Phát hiện giao diện đăng nhập trên YouTube Studio",
+    [AUTH_LOGOUT_REASON.PASSWORD_CHALLENGE]:
+      "Google yêu cầu nhập lại mật khẩu",
+    [AUTH_LOGOUT_REASON.SIGNED_OUT_DIALOG]:
+      "Phát hiện dialog đã đăng xuất trên YouTube Studio",
+    [AUTH_LOGOUT_REASON.COOKIE_REMOVED]:
+      "Cookie phiên YouTube bị xóa",
+    [AUTH_LOGOUT_REASON.SESSION_LOST]:
+      "Mất phiên đăng nhập YouTube",
+  };
+
+  function formatAuthLogoutReason(reason) {
+    const code = String(reason || "").trim() || AUTH_LOGOUT_REASON.SIGNED_OUT_DIALOG;
+    const label = AUTH_LOGOUT_REASON_LABEL[code];
+    if (label) return `${label} (${code})`;
+    return code;
+  }
 
   globalThis.AuthLogoutUtils = {
     STUDIO_CHANNEL_RE,
@@ -211,7 +296,12 @@
     isGoogleSignInUrl,
     extractChannelIdFromSignInContinue,
     isStudioLogoutNavigation,
+    isStudioSomethingWentWrongText,
+    isPasswordChallengeText,
+    isSignedOutDialogText,
     AUTH_LOGOUT_REASON,
+    AUTH_LOGOUT_REASON_LABEL,
+    formatAuthLogoutReason,
   };
 })();
 

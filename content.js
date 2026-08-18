@@ -5,13 +5,17 @@
   const AUTH_CHECK_MS = 2000;
 
   let authLogoutEmitted = false;
+  let studioPageErrorEmitted = false;
+  let pageIsUnloading = false;
 
   function emitAuthLogout(reason, extra) {
-    if (authLogoutEmitted) return;
+    if (authLogoutEmitted || pageIsUnloading) return;
     const info = getChannelInfo();
-    if (!info.channelId || info.channelId === "unknown") return;
+    // Vẫn emit khi channelId unknown — bridge fallback lastKnown / URL / storage.
 
     authLogoutEmitted = true;
+    stopHeartbeat();
+    console.warn("[CONTENT-LOGOUT] detect=signed_out send=postMessage", reason, info.channelId);
     window.postMessage(
       {
         type: "YOUTUBE_AUTH_LOGOUT",
@@ -25,7 +29,322 @@
     );
   }
 
+  function emitStudioPageError(snippet, meta = {}) {
+    if (studioPageErrorEmitted || pageIsUnloading) return;
+    const info = getChannelInfo();
+    // Vẫn emit khi channelId unknown — bridge fallback lastKnown / URL / storage.
+
+    studioPageErrorEmitted = true;
+    stopHeartbeat();
+    console.warn("[CONTENT-STUDIO-ERR] detect=error_section send=postMessage", info.channelId);
+    window.postMessage(
+      {
+        type: "YOUTUBE_STUDIO_PAGE_ERROR",
+        channelId: info.channelId,
+        channelName: info.channelName,
+        pageUrl: window.location.href,
+        snippet: String(snippet || "").slice(0, 160),
+        videoId: meta.videoId || "",
+        tabKind: meta.tabKind || "channel",
+        at: new Date().toISOString(),
+      },
+      "*",
+    );
+  }
+
+  function getPageProbeText() {
+    try {
+      const title = document.title || "";
+      // Advanced mode: error nằm vùng content lớn — lấy đủ text
+      const bodyText = (document.body?.innerText || "").slice(0, 12000);
+      return `${title}\n${bodyText}`;
+    } catch {
+      return document.title || "";
+    }
+  }
+
+  function querySelectorAllDeep(selector, root, depth, acc) {
+    if (!root || depth > 12) return acc;
+    try {
+      if (root.querySelectorAll) {
+        acc.push(...root.querySelectorAll(selector));
+      }
+    } catch {
+      /* ignore */
+    }
+    const els = root.querySelectorAll ? root.querySelectorAll("*") : [];
+    for (const el of els) {
+      if (el.shadowRoot) {
+        querySelectorAllDeep(selector, el.shadowRoot, depth + 1, acc);
+      }
+    }
+    return acc;
+  }
+
+  function isPaintedOnScreen(el) {
+    try {
+      if (!el || el.hidden || el.hasAttribute("hidden")) return false;
+      if (el.getAttribute("aria-hidden") === "true") return false;
+      if (el.getClientRects().length === 0) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width < 8 || r.height < 8) return false;
+      if (
+        r.bottom < 0 ||
+        r.right < 0 ||
+        r.top > window.innerHeight ||
+        r.left > window.innerWidth
+      ) {
+        return false;
+      }
+      const style = window.getComputedStyle(el);
+      return (
+        style.display !== "none" &&
+        style.visibility !== "hidden" &&
+        style.opacity !== "0"
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  function isStudioErrorText(text) {
+    const t = String(text || "").toLowerCase();
+    return (
+      t.includes("xảy ra lỗi") ||
+      t.includes("went wrong") ||
+      t.includes("rất tiếc") ||
+      t.includes("an error occurred")
+    );
+  }
+
+  function isRetryLabel(el) {
+    const label = (
+      el.innerText ||
+      el.textContent ||
+      el.getAttribute("aria-label") ||
+      ""
+    )
+      .trim()
+      .toLowerCase();
+    return label === "retry" || label === "thử lại" || label.includes("thử lại");
+  }
+
+  /**
+   * Chỉ báo khi UI lỗi đang vẽ trên màn hình.
+   * ytcp-error-section + enable-retry luôn có trong DOM dù trang bình thường.
+   */
+  function findYtcpErrorSectionSnippet() {
+    try {
+      const sections = querySelectorAllDeep(
+        "ytcp-error-section",
+        document,
+        0,
+        [],
+      );
+      for (const section of sections) {
+        if (!isPaintedOnScreen(section)) continue;
+        const box = section.getBoundingClientRect();
+        if (box.height < 80) continue;
+
+        const messages = querySelectorAllDeep(
+          "#error-message",
+          section.shadowRoot || section,
+          0,
+          [],
+        );
+        const retries = querySelectorAllDeep(
+          "#error-retry-button",
+          section.shadowRoot || section,
+          0,
+          [],
+        );
+        const visibleMsg = messages.find(
+          (el) => isPaintedOnScreen(el) && isStudioErrorText(el.innerText || ""),
+        );
+        const visibleRetry = retries.find(
+          (el) => isPaintedOnScreen(el) && isRetryLabel(el),
+        );
+        if (visibleMsg && visibleRetry) {
+          return (visibleMsg.innerText || "").trim() || "Rất tiếc, đã xảy ra lỗi.";
+        }
+        const paintedText = String(
+          section.innerText || document.body?.innerText || "",
+        ).toLowerCase();
+        if (
+          isStudioErrorText(paintedText) &&
+          (paintedText.includes("thử lại") || paintedText.includes("retry"))
+        ) {
+          return (visibleMsg?.innerText || "").trim() || "Rất tiếc, đã xảy ra lỗi.";
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    return null;
+  }
+
+  /**
+   * Chỉ nhận khi có nút Retry visible + text Oops gần đó.
+   * Không scan cả body (tránh false positive khi đóng tab).
+   */
+  function findStudioOopsErrorSnippet() {
+    try {
+      const fromSection = findYtcpErrorSectionSnippet();
+      if (fromSection) return fromSection;
+
+      // Fast path: detect trực tiếp qua id cố định của ytcp-error-section
+      const errorMsg = document.getElementById("error-message");
+      const retryById = document.getElementById("error-retry-button");
+      if (
+        errorMsg &&
+        retryById &&
+        isPaintedOnScreen(errorMsg) &&
+        isPaintedOnScreen(retryById)
+      ) {
+        const msgText = (errorMsg.innerText || "").trim();
+        if (isStudioErrorText(msgText)) {
+          return msgText || "Rất tiếc, đã xảy ra lỗi.";
+        }
+      }
+
+      // Fallback: tìm nút Retry visible rồi traverse lên
+      const buttons = Array.from(
+        document.querySelectorAll("button, ytcp-button, tp-yt-paper-button"),
+      );
+      const retryBtn = buttons.find((el) => {
+        if (el.offsetParent === null && el.getClientRects().length === 0) {
+          return false;
+        }
+        const label = (el.textContent || el.getAttribute("aria-label") || "")
+          .trim()
+          .toLowerCase();
+        return label === "retry" || label === "thử lại";
+      });
+      if (!retryBtn) return null;
+
+      let root = retryBtn.parentElement;
+      for (let i = 0; i < 8 && root; i++) {
+        const text = (root.innerText || root.textContent || "")
+          .replace(/\s+/g, " ")
+          .trim()
+          .toLowerCase();
+        if (text.includes("oops") && text.includes("something went wrong")) {
+          return "Oops, something went wrong.";
+        }
+        if (text.includes("something went wrong") && text.length < 400) {
+          return "Oops, something went wrong.";
+        }
+        // Tiếng Việt: "Rất tiếc, đã xảy ra lỗi"
+        if (
+          (text.includes("rất tiếc") || text.includes("rat tiec")) &&
+          (text.includes("xảy ra lỗi") || text.includes("xay ra loi"))
+        ) {
+          return "Rất tiếc, đã xảy ra lỗi.";
+        }
+        if (
+          (text.includes("đã xảy ra lỗi") || text.includes("xảy ra lỗi")) &&
+          text.length < 400
+        ) {
+          return "Rất tiếc, đã xảy ra lỗi.";
+        }
+        root = root.parentElement;
+      }
+    } catch {
+      /* ignore */
+    }
+    return null;
+  }
+
+  function hasVisiblePasswordInput() {
+    try {
+      const inputs = document.querySelectorAll('input[type="password"]');
+      for (const el of inputs) {
+        if (el.offsetParent !== null || el.getClientRects().length > 0) {
+          return true;
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    return false;
+  }
+
+  /**
+   * body.innerText đi qua layout tree — đọc được chữ trong closed shadow
+   * (querySelector h1.dialog-title thì không). Chỉ exact phrase, không match
+   * nút "Đăng xuất" của account switcher.
+   *
+   * Fallback sang textContent khi innerText empty (tab background — Chrome không
+   * compute layout cho tab không active, innerText trả về rỗng).
+   */
+  function pageHasSignedOutPhrase() {
+    try {
+      const body = document.body || document.documentElement;
+      const innerText = String(body?.innerText || "");
+      // textContent không phụ thuộc layout — luôn sẵn kể cả khi tab background.
+      const t = (innerText || String(body?.textContent || "")).toLowerCase();
+      return (
+        t.includes("bạn hiện đã đăng xuất") ||
+        t.includes("you have been signed out") ||
+        t.includes("you've been signed out")
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Detect dialog overlay "Bạn hiện đã đăng xuất" / "You have been signed out"
+   * bằng CSS selector trực tiếp — tránh phụ thuộc vào innerText qua Shadow DOM.
+   * Cấu trúc: tp-yt-paper-dialog[with-backdrop] > h1.dialog-title + button[aria-label="Đăng nhập"]
+   */
+  function findSignedOutDialog() {
+    if (pageHasSignedOutPhrase()) return true;
+    try {
+      const dialogs = document.querySelectorAll(
+        'tp-yt-paper-dialog[with-backdrop][role="dialog"], tp-yt-paper-dialog[with-backdrop][aria-modal="true"]',
+      );
+      for (const dialog of dialogs) {
+        if (dialog.hidden || dialog.getAttribute("aria-hidden") === "true") continue;
+
+        const titleEl = dialog.querySelector(
+          'h1.dialog-title, [class*="dialog-title"]',
+        );
+        const titleText = (titleEl?.textContent || titleEl?.innerText || "")
+          .trim()
+          .toLowerCase();
+
+        if (
+          titleText.includes("đã đăng xuất") ||
+          titleText.includes("đăng xuất") ||
+          titleText.includes("signed out")
+        ) {
+          return true;
+        }
+
+        // Fallback: tìm class ytcp-auth-confirmation-dialog
+        const authMsg = dialog.querySelector(".ytcp-auth-confirmation-dialog");
+        if (authMsg) {
+          const msgText = (authMsg.textContent || authMsg.innerText || "")
+            .trim()
+            .toLowerCase();
+          if (
+            msgText.includes("đăng nhập vào kênh") ||
+            msgText.includes("sign in to your channel")
+          ) {
+            return true;
+          }
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    return false;
+  }
+
   function checkAuthFromLocation() {
+    if (pageIsUnloading) return;
+
     const href = window.location.href;
     if (AuthLogoutUtils.isGoogleSignInUrl(href)) {
       emitAuthLogout(AuthLogoutUtils.AUTH_LOGOUT_REASON.PAGE_REDIRECT, {
@@ -35,7 +354,7 @@
     }
 
     const channelId = AuthLogoutUtils.extractChannelIdFromStudioUrl(href);
-    if (!channelId) return;
+    const probe = getPageProbeText();
 
     try {
       const title = (document.title || "").toLowerCase();
@@ -45,15 +364,124 @@
         title.includes("log in")
       ) {
         emitAuthLogout(AuthLogoutUtils.AUTH_LOGOUT_REASON.SIGN_IN_DOM);
+        return;
       }
     } catch {
       /* ignore */
+    }
+
+    if (
+      AuthLogoutUtils.isPasswordChallengeText(probe) ||
+      (hasVisiblePasswordInput() &&
+        /password|mật khẩu|mat khau/i.test(probe))
+    ) {
+      if (channelId || getChannelInfo().channelId !== "unknown") {
+        emitAuthLogout(AuthLogoutUtils.AUTH_LOGOUT_REASON.PASSWORD_CHALLENGE, {
+          signInUrl: href,
+        });
+        return;
+      }
+    }
+
+    // Detect overlay dialog "Bạn hiện đã đăng xuất" / "You have been signed out"
+    // xuất hiện ngay trên trang Studio mà không redirect URL
+    if (findSignedOutDialog()) {
+      emitAuthLogout(AuthLogoutUtils.AUTH_LOGOUT_REASON.SIGNED_OUT_DIALOG, {
+        signInUrl: href,
+      });
+      return;
+    }
+
+    // TH2: bắt buộc Retry + Oops gần nút — không loose-match cả trang
+    const oopsSnippet = findStudioOopsErrorSnippet();
+    if (oopsSnippet) {
+      emitStudioPageError(oopsSnippet, {
+        tabKind: isVideoDetailPage(href) ? "video" : "channel",
+        videoId: pageVideoId(href) || "",
+      });
+    } else if (studioPageErrorEmitted) {
+      studioPageErrorEmitted = false;
     }
   }
 
   function startAuthWatch() {
     checkAuthFromLocation();
     setInterval(checkAuthFromLocation, AUTH_CHECK_MS);
+
+    // MutationObserver: bắt ngay khi dialog "Bạn hiện đã đăng xuất" xuất hiện
+    // thay vì chờ interval 2 giây.
+    try {
+      const observer = new MutationObserver((mutations) => {
+        if (authLogoutEmitted || pageIsUnloading) return;
+        for (const mutation of mutations) {
+          for (const node of mutation.addedNodes) {
+            if (node.nodeType !== Node.ELEMENT_NODE) continue;
+            // Kiểm tra chính node được thêm vào
+            if (isSignedOutDialogNode(node)) {
+              emitAuthLogout(AuthLogoutUtils.AUTH_LOGOUT_REASON.SIGNED_OUT_DIALOG, {
+                signInUrl: window.location.href,
+              });
+              return;
+            }
+            // Kiểm tra descendants (dialog có thể thêm vào wrapper)
+            const inner = node.querySelector &&
+              node.querySelector('tp-yt-paper-dialog[with-backdrop], h1.dialog-title');
+            if (inner && findSignedOutDialog()) {
+              emitAuthLogout(AuthLogoutUtils.AUTH_LOGOUT_REASON.SIGNED_OUT_DIALOG, {
+                signInUrl: window.location.href,
+              });
+              return;
+            }
+            const tag = (node.tagName || "").toLowerCase();
+            if (
+              tag === "ytcp-error-section" ||
+              (node.querySelector && node.querySelector("ytcp-error-section"))
+            ) {
+              const oopsSnippet = findStudioOopsErrorSnippet();
+              if (oopsSnippet) {
+                emitStudioPageError(oopsSnippet, {
+                  tabKind: isVideoDetailPage(window.location.href)
+                    ? "video"
+                    : "channel",
+                  videoId: pageVideoId(window.location.href) || "",
+                });
+                return;
+              }
+            }
+          }
+        }
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+    } catch {
+      /* ignore — interval fallback vẫn hoạt động */
+    }
+  }
+
+  /**
+   * Kiểm tra một DOM node có phải dialog "Bạn hiện đã đăng xuất" không.
+   */
+  function isSignedOutDialogNode(node) {
+    try {
+      const tag = (node.tagName || "").toLowerCase();
+      // Node chính là tp-yt-paper-dialog
+      if (tag === "tp-yt-paper-dialog" && node.hasAttribute("with-backdrop")) {
+        const title = node.querySelector('h1.dialog-title, [class*="dialog-title"]');
+        const titleText = (title?.textContent || "").trim().toLowerCase();
+        if (titleText.includes("đăng xuất") || titleText.includes("signed out")) {
+          return true;
+        }
+        const authMsg = node.querySelector(".ytcp-auth-confirmation-dialog");
+        if (authMsg) {
+          const t = (authMsg.textContent || "").trim().toLowerCase();
+          if (t.includes("đăng nhập vào kênh") || t.includes("sign in to your channel")) {
+            return true;
+          }
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    return false;
   }
 
   // Trick YouTube Studio into thinking the tab is always visible/active
@@ -862,6 +1290,18 @@
       return cachedChannelInfo;
     }
 
+    // Khi YouTube xóa ytcfg/DOM lúc logout (dialog overlay, không đổi URL),
+    // resolvedId có thể = "unknown" dù URL không thay đổi.
+    // Giữ nguyên cache last-known-good để emitAuthLogout() không bị drop silently.
+    if (
+      resolvedId === "unknown" &&
+      cachedChannelInfo?.channelId &&
+      cachedChannelInfo.channelId !== "unknown" &&
+      cachedChannelHref === href
+    ) {
+      return cachedChannelInfo;
+    }
+
     if (
       videoId &&
       resolvedId !== "unknown" &&
@@ -932,7 +1372,11 @@
   }
 
   function sendChannelActive(info) {
+    if (authLogoutEmitted && (findSignedOutDialog() || pageHasSignedOutPhrase())) {
+      return;
+    }
     authLogoutEmitted = false;
+    studioPageErrorEmitted = false;
     window.postMessage(
       {
         type: "YOUTUBE_CHANNEL_ACTIVE",
@@ -1064,13 +1508,26 @@
 
   let heartbeatInterval = null;
 
+  function stopHeartbeat() {
+    if (heartbeatInterval) {
+      clearInterval(heartbeatInterval);
+      heartbeatInterval = null;
+    }
+  }
+
   function startHeartbeat(initialInfo) {
     if (heartbeatInterval) clearInterval(heartbeatInterval);
+    // Không chặn ở đây — cho phép extension phục hồi sau khi user đăng nhập lại
+    // trên cùng tab mà không reload. sendChannelActive() bên dưới sẽ reset flags.
     const info = initialInfo || getChannelInfo();
     if (!info.channelId || info.channelId === "unknown") return;
     sendChannelActive(info);
     sendHeartbeatTrigger(info);
     heartbeatInterval = setInterval(() => {
+      if (authLogoutEmitted || studioPageErrorEmitted) {
+        stopHeartbeat();
+        return;
+      }
       const currentInfo = getChannelInfo();
       if (currentInfo.channelId === "unknown") return;
       sendChannelActive(currentInfo);
@@ -1132,6 +1589,7 @@
   }
 
   function reportTabClosing() {
+    pageIsUnloading = true;
     const info = getChannelInfo();
     if (!info.channelId || info.channelId === "unknown") return;
     window.postMessage(
