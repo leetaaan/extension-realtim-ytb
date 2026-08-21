@@ -229,11 +229,6 @@ function buildStudioPageErrorAlertText(details = {}) {
     `📑 Tab: ${isVideo ? "Video analytics" : "Channel analytics"}`,
   );
 
-  if (details.pageUrl) {
-    lines.push(
-      `🔗 URL: <code>${escapeTelegramHtml(String(details.pageUrl).slice(0, 180))}</code>`,
-    );
-  }
   if (details.snippet) {
     lines.push(
       `📝 Chi tiết: ${escapeTelegramHtml(String(details.snippet).slice(0, 160))}`,

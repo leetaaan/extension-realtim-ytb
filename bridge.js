@@ -33,22 +33,38 @@ let lastKnownChannelId = null;
 let lastKnownChannelName = null;
 let cachedApiBase = "";
 let cachedApiKey = "";
+let cachedApiEndpointRaw = "";
 
 const DEFAULT_API_ENDPOINT = "https://seeding-api.gmasocial.net";
 const API_PUBLIC_PATH = "/ytb-like/api/v1/public";
-const DEFAULT_LOGOUT_BOT_TOKEN = "8776691837:AAHvCsQs49XVWXGuMsvG8Jx3sBar4oN7T4w";
-const DEFAULT_CHANNEL_CHAT_ID = "-5067591202";
-const DEFAULT_VIDEO_CHAT_ID = "-5432095835";
-const DEFAULT_LOGOUT_CHAT_ID = DEFAULT_CHANNEL_CHAT_ID;
+const STAGING_BOT_TOKEN = "8776691837:AAHvCsQs49XVWXGuMsvG8Jx3sBar4oN7T4w";
+const PRODUCTION_BOT_TOKEN = "8813241112:AAE7W7sHzoQBVdRGoYFnLjUBHKOrWjjAHDA";
+const STAGING_CHANNEL_CHAT_ID = "-5067591202";
+const PRODUCTION_CHANNEL_CHAT_ID = "-5143804608";
+const STAGING_VIDEO_CHAT_ID = "-5432095835";
+const PRODUCTION_VIDEO_CHAT_ID = "-5399989753"; // FM-ExtensionRealtimeVideo
+
+function isProductionApi() {
+  // Không fallback DEFAULT (gmasocial) — endpoint trống / staging thì vào nhóm staging.
+  const host = String(cachedApiEndpointRaw || cachedApiBase || "").toLowerCase();
+  return host.includes("seeding-api.gmasocial.net");
+}
+
+function fallbackBotToken() {
+  return isProductionApi() ? PRODUCTION_BOT_TOKEN : STAGING_BOT_TOKEN;
+}
+
+function fallbackChannelChatId() {
+  return isProductionApi() ? PRODUCTION_CHANNEL_CHAT_ID : STAGING_CHANNEL_CHAT_ID;
+}
 
 function cacheApiConfig() {
   try {
     if (!chrome.runtime?.id) return;
     chrome.storage.local.get({ apiEndpoint: "", apiKey: "" }, (result) => {
       if (chrome.runtime.lastError) return;
-      const endpoint = String(result.apiEndpoint || DEFAULT_API_ENDPOINT)
-        .trim()
-        .replace(/\/+$/, "") || DEFAULT_API_ENDPOINT;
+      cachedApiEndpointRaw = String(result.apiEndpoint || "").trim();
+      const endpoint = cachedApiEndpointRaw.replace(/\/+$/, "") || DEFAULT_API_ENDPOINT;
       cachedApiBase = `${endpoint}${API_PUBLIC_PATH}`;
       cachedApiKey = String(result.apiKey || "").trim();
     });
@@ -613,9 +629,8 @@ function readApiConfigFromStorage() {
     try {
       chrome.storage.local.get({ apiEndpoint: "", apiKey: "" }, (result) => {
         if (!chrome.runtime.lastError) {
-          const endpoint = String(result.apiEndpoint || DEFAULT_API_ENDPOINT)
-            .trim()
-            .replace(/\/+$/, "") || DEFAULT_API_ENDPOINT;
+          cachedApiEndpointRaw = String(result.apiEndpoint || "").trim();
+          const endpoint = cachedApiEndpointRaw.replace(/\/+$/, "") || DEFAULT_API_ENDPOINT;
           cachedApiBase = `${endpoint}${API_PUBLIC_PATH}`;
           cachedApiKey = String(result.apiKey || "").trim();
         }
@@ -656,7 +671,7 @@ async function postTelegramDirect(message, chatId, label) {
     console.warn(`[${label}] telegram skip — chưa cấu hình chat id`);
     return false;
   }
-  const url = `https://api.telegram.org/bot${DEFAULT_LOGOUT_BOT_TOKEN}/sendMessage`;
+  const url = `https://api.telegram.org/bot${fallbackBotToken()}/sendMessage`;
   console.warn(`[${label}] POST telegram direct`);
   const resp = await fetch(url, {
     method: "POST",
@@ -678,11 +693,14 @@ function studioNotifyType(details) {
 }
 
 function fallbackChatIdForType(notifyType) {
-  return notifyType === "video" ? DEFAULT_VIDEO_CHAT_ID : DEFAULT_CHANNEL_CHAT_ID;
+  if (notifyType === "video") {
+    return isProductionApi() ? PRODUCTION_VIDEO_CHAT_ID : STAGING_VIDEO_CHAT_ID;
+  }
+  return fallbackChannelChatId();
 }
 
 async function postLogoutToTelegram(message) {
-  return postTelegramDirect(message, DEFAULT_LOGOUT_CHAT_ID, "BRIDGE-LOGOUT");
+  return postTelegramDirect(message, fallbackChannelChatId(), "BRIDGE-LOGOUT");
 }
 
 async function postStudioErrorToTelegram(message, notifyType) {
@@ -838,10 +856,8 @@ function wipeStaleAlertLocksOnce(done) {
     if (typeof done === "function") done();
   };
   try {
-    // logoutNotifySentAt KHÔNG wipe — background có thể đã set để dedup khi user quay lại Studio.
-    // Timestamp TTL 90s (LOGOUT_CROSS_TAB_DEDUP_MS) tự hết hạn, không mute vĩnh viễn.
     chrome.storage.local.remove(
-      ["logoutNotifiedIds", "studioErrorNotifiedKeys"],
+      ["logoutNotifiedIds", "logoutNotifySentAt", "studioErrorNotifiedKeys"],
       () => {
         void chrome.runtime.lastError;
         finish();
@@ -1057,9 +1073,6 @@ function buildStudioPageErrorMessage(details) {
     lines.push(`🎬 Video ID: <code>${details.videoId}</code>`);
   }
   lines.push(`📑 Tab: ${isVideo ? "Video analytics" : "Channel analytics"}`);
-  if (details.pageUrl) {
-    lines.push(`🔗 URL: <code>${String(details.pageUrl).slice(0, 180)}</code>`);
-  }
   if (details.snippet) {
     lines.push(`📝 Chi tiết: ${String(details.snippet).slice(0, 160)}`);
   }
@@ -1217,75 +1230,56 @@ function sendClaimedLogout(channelId, channelName, reason) {
 
   if (Date.now() - lastLogoutSendAt < 1000) {
     console.warn("[BRIDGE-LOGOUT] detect=signed_out skip=dup_1s", channelId);
+    releaseLogoutClaim(channelId);
     return;
   }
   lastLogoutSendAt = Date.now();
 
-  console.warn("[BRIDGE-LOGOUT] detect=signed_out send=start", { channelId, reason });
+  console.warn("[BRIDGE-LOGOUT] detect=signed_out send=sw", { channelId, reason });
 
-  const send = () =>
-    postLogoutToBackend(message)
-      .catch((err) => {
-        console.error("[BRIDGE-LOGOUT] backend error:", err);
-        return false;
-      })
-      .then((ok) => {
-        if (ok) {
-          console.warn("[BRIDGE-LOGOUT] send=backend_ok");
-          return true;
-        }
-        console.warn("[BRIDGE-LOGOUT] send=telegram_fallback chat=", DEFAULT_LOGOUT_CHAT_ID);
-        return postLogoutToTelegram(message);
-      });
-
-  const runSend = () => {
-    const locks = navigator.locks;
-    if (!locks?.request) return send();
-    return locks.request(
-      `yt-studio-logout-notify:${channelId}`,
-      { ifAvailable: true },
-      (lock) => {
-        if (!lock) {
-          console.warn("[BRIDGE-LOGOUT] detect=signed_out skip=lock_busy", channelId);
-          return "busy";
-        }
-        return send();
-      },
-    );
-  };
-
-  const startSend = () =>
-    runSend()
-      .then((ok) => {
-        if (ok === "busy") {
-          console.warn("[BRIDGE-LOGOUT] skip=lock_busy — keep claim, no mark delivered");
-          return;
-        }
-        console.warn("[BRIDGE-LOGOUT] send=", ok ? "ok" : "failed");
-        if (ok) markLogoutDelivered(channelId);
-        else releaseLogoutClaim(channelId);
-      })
-      .catch((err) => {
-        console.error("[BRIDGE-LOGOUT] notify error:", err);
-        releaseLogoutClaim(channelId);
-      });
-
-  try {
-    chrome.storage.local.get({ logoutNotifySentAt: {} }, (result) => {
-      if (chrome.runtime.lastError) {
-        startSend();
-        return;
+  const notifyBackground = () =>
+    new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(
+          {
+            type: "YOUTUBE_AUTH_LOGOUT",
+            channelId,
+            channelName,
+            reason,
+            at: new Date().toISOString(),
+          },
+          (resp) => {
+            if (chrome.runtime.lastError) {
+              console.warn("[BRIDGE-LOGOUT] SW error:", chrome.runtime.lastError.message);
+              resolve(false);
+              return;
+            }
+            resolve(Boolean(resp?.ok));
+          },
+        );
+      } catch (err) {
+        console.error("[BRIDGE-LOGOUT] sendMessage failed:", err);
+        resolve(false);
       }
-      const at = Number(result.logoutNotifySentAt?.[channelId]) || 0;
-      if (at && Date.now() - at < LOGOUT_CROSS_TAB_DEDUP_MS) {
-        console.warn("[BRIDGE-LOGOUT] detect=signed_out skip=already_delivered", channelId);
-        return;
-      }
-      startSend();
     });
-  } catch {
-    startSend();
-  }
+
+  notifyBackground()
+    .then((ok) => {
+      if (ok) {
+        console.warn("[BRIDGE-LOGOUT] send=sw_ok");
+        markLogoutDelivered(channelId);
+        return;
+      }
+      console.warn("[BRIDGE-LOGOUT] send=telegram_page_fallback chat=", fallbackChannelChatId());
+      return postLogoutToTelegram(message).then((tgOk) => {
+        if (tgOk) markLogoutDelivered(channelId);
+        else releaseLogoutClaim(channelId);
+      });
+    })
+    .catch((err) => {
+      console.error("[BRIDGE-LOGOUT] notify error:", err);
+      releaseLogoutClaim(channelId);
+    });
 }
 
 function fireBridgeLogout(channelId, channelName, reason) {

@@ -35,23 +35,40 @@ function withKeepAlive(fn) {
   });
 }
 
-const AUTH_LOGOUT_DEDUP_MS = 5 * 60 * 1000;
+const AUTH_LOGOUT_DEDUP_MS = 60 * 1000;
 const recentAuthLogoutAt = new Map();
 
-// Fallback bot token + chat ID (giống bridge.js) — dùng khi API key chưa cấu hình.
-const BG_FALLBACK_BOT_TOKEN = "8776691837:AAHvCsQs49XVWXGuMsvG8Jx3sBar4oN7T4w";
-const BG_FALLBACK_LOGOUT_CHAT_ID = "-5067591202";
+// Fallback bot + chat (giống bridge.js) — dùng khi API key chưa cấu hình.
+const BG_STAGING_BOT_TOKEN = "8776691837:AAHvCsQs49XVWXGuMsvG8Jx3sBar4oN7T4w";
+const BG_PRODUCTION_BOT_TOKEN = "8813241112:AAE7W7sHzoQBVdRGoYFnLjUBHKOrWjjAHDA";
+const BG_STAGING_LOGOUT_CHAT_ID = "-5067591202";
+const BG_PRODUCTION_LOGOUT_CHAT_ID = "-5143804608";
+
+function isProductionApiEndpoint(endpoint) {
+  return String(endpoint || "").toLowerCase().includes("seeding-api.gmasocial.net");
+}
 
 async function sendLogoutTelegramDirect(message) {
-  if (!BG_FALLBACK_BOT_TOKEN || !BG_FALLBACK_LOGOUT_CHAT_ID) return false;
+  // Chỉ production khi user ghi đúng host gmasocial. Endpoint trống / staging → nhóm staging.
+  let production = false;
+  try {
+    const stored = await chrome.storage.local.get({ apiEndpoint: "" });
+    production = isProductionApiEndpoint(stored.apiEndpoint);
+  } catch {
+    production = false;
+  }
+  const botToken = production ? BG_PRODUCTION_BOT_TOKEN : BG_STAGING_BOT_TOKEN;
+  const chatId = production ? BG_PRODUCTION_LOGOUT_CHAT_ID : BG_STAGING_LOGOUT_CHAT_ID;
+  console.warn("[BG-LOGOUT] telegram target:", production ? "production" : "staging", chatId);
+  if (!botToken || !chatId) return false;
   try {
     const resp = await fetch(
-      `https://api.telegram.org/bot${BG_FALLBACK_BOT_TOKEN}/sendMessage`,
+      `https://api.telegram.org/bot${botToken}/sendMessage`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          chat_id: BG_FALLBACK_LOGOUT_CHAT_ID,
+          chat_id: chatId,
           text: message,
           parse_mode: "HTML",
         }),
@@ -659,7 +676,7 @@ async function handleAuthLogoutEvent(payload) {
 
   if (!channelId) {
     console.warn("[DBG-LOGOUT] SKIP — no tracked channel to report");
-    return;
+    return { ok: false, error: "no_channel" };
   }
 
   const lastAt = Math.max(
@@ -668,70 +685,40 @@ async function handleAuthLogoutEvent(payload) {
   );
   if (Date.now() - lastAt < AUTH_LOGOUT_DEDUP_MS) {
     console.warn("[DBG-LOGOUT] SKIP — dedup (last sent", Math.round((Date.now() - lastAt) / 1000), "s ago)");
-    return;
+    return { ok: true, skipped: "dedup" };
   }
 
   const channelName =
     payload.channelName || channels[channelId]?.channelName || channelId;
 
   await markChannelAuthLogout(channelId, payload.reason, payload.at);
+  await chrome.storage.local.set({ youtubeSessionAlive: false });
+
+  // Gửi thẳng Telegram từ service worker (có host_permissions, không bị CORS).
+  // Không dựa BE: production server có thể chưa deploy chat ID nhóm mới.
+  const reasonLabel = AuthLogoutUtils.formatAuthLogoutReason(payload.reason);
+  const message = TelegramAlertFormat.buildLogoutNotifyMessage(
+    channelId, channelName, reasonLabel, { source: fromBridge ? "bridge" : "background" },
+  );
+
+  console.warn(`[YT Background] Auth logout — gửi Telegram: ${channelName} (${channelId}): ${payload.reason}`);
+  const sent = await sendLogoutTelegramDirect(message);
+  if (!sent) {
+    console.warn("[YT Background] Auth logout Telegram failed");
+    return { ok: false, error: "telegram_failed" };
+  }
 
   const now = Date.now();
   recentAuthLogoutAt.set(channelId, now);
+  const stored2 = await chrome.storage.local.get({ logoutNotifySentAt: {} });
+  const sentMap = stored2.logoutNotifySentAt || {};
+  sentMap[channelId] = now;
   await chrome.storage.local.set({
     lastAuthLogoutNotifyAt: now,
-    youtubeSessionAlive: false,
+    logoutNotifySentAt: sentMap,
   });
-
-  if (fromBridge) {
-    // Bridge gửi Telegram trực tiếp — background chỉ mark storage.
-    console.warn(
-      `[YT Background] Auth logout marked for ${channelName} (${channelId}): ${payload.reason} — Telegram do bridge gửi`,
-    );
-    return;
-  }
-
-  // Background phát hiện mất phiên (cookie removed / session_lost).
-  // Bridge có thể đã chết (tab redirect) — gửi Telegram từ background.
-  console.warn(`[YT Background] Auth logout — gửi Telegram từ background: ${channelName} (${channelId}): ${payload.reason}`);
-
-  const reasonLabel = AuthLogoutUtils.formatAuthLogoutReason(payload.reason);
-  const message = TelegramAlertFormat.buildLogoutNotifyMessage(
-    channelId, channelName, reasonLabel, { source: "background" },
-  );
-
-  let sent = false;
-
-  // 1. Thử qua backend API (cần API key cấu hình trong extension settings).
-  try {
-    if (await isAlertsConfigured()) {
-      await sendAlertViaApi(message, "channel");
-      sent = true;
-      console.warn(`[YT Background] Auth logout sent via API: ${channelName} (${channelId})`);
-    } else {
-      console.warn("[YT Background] Auth logout — API chưa cấu hình, thử Telegram direct");
-    }
-  } catch (err) {
-    console.warn("[YT Background] Auth logout API failed, thử Telegram direct:", err.message);
-  }
-
-  // 2. Fallback: gửi thẳng Telegram (bot token hardcoded, không cần cấu hình API key).
-  if (!sent) {
-    sent = await sendLogoutTelegramDirect(message);
-    if (sent) {
-      console.warn(`[YT Background] Auth logout sent via Telegram direct: ${channelName} (${channelId})`);
-    } else {
-      console.warn("[YT Background] Auth logout Telegram failed (cả API lẫn direct)");
-    }
-  }
-
-  // Lưu sentAt để bridge không gửi lại khi user quay lại Studio trong 90s.
-  if (sent) {
-    const stored2 = await chrome.storage.local.get({ logoutNotifySentAt: {} });
-    const sentMap = stored2.logoutNotifySentAt || {};
-    sentMap[channelId] = now;
-    await chrome.storage.local.set({ logoutNotifySentAt: sentMap });
-  }
+  console.warn(`[YT Background] Auth logout Telegram sent OK: ${channelName} (${channelId})`);
+  return { ok: true };
 }
 
 const STUDIO_PAGE_ERROR_DEDUP_MS = 5 * 60 * 1000;
@@ -850,14 +837,82 @@ async function notifyLogoutForChannelIds(channelIds, reason, signInUrl) {
   }
 }
 
-async function scanStudioTabsForLogout(_triggerUrl) {
-  // Logout chuẩn chỉ gửi từ bridge.js (signed_out_dialog).
-  // Không scan tab Google + Studio — sau khi login lại tab accounts.google.com
-  // thường vẫn mở, sẽ báo logout nhầm.
+function detectGoogleAccountSignedOutInPage() {
+  const t = String(
+    document.body?.innerText || document.body?.textContent || "",
+  ).toLowerCase();
+  return (
+    t.includes("đã đăng xuất") ||
+    t.includes("da dang xuat") ||
+    t.includes("signed out") ||
+    t.includes("you are signed out")
+  );
+}
+
+const googleSignInInspectAt = new Map();
+const GOOGLE_SIGNIN_INSPECT_DEDUP_MS = 20 * 1000;
+
+async function inspectGoogleSignInTab(tabId, signInUrl) {
+  const last = googleSignInInspectAt.get(tabId) || 0;
+  if (Date.now() - last < GOOGLE_SIGNIN_INSPECT_DEDUP_MS) return;
+
+  let signedOut = false;
+  try {
+    const injected = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: detectGoogleAccountSignedOutInPage,
+    });
+    signedOut = Boolean(injected?.[0]?.result);
+  } catch (err) {
+    console.warn("[SESSION] google sign-in inspect failed:", err.message);
+  }
+
+  if (!signedOut) {
+    console.warn("[SESSION] google sign-in tab — chưa thấy chữ đăng xuất, bỏ qua");
+    return;
+  }
+  googleSignInInspectAt.set(tabId, Date.now());
+
+  const { channelIds } = await resolveLogoutTargets();
+  if (channelIds.length === 0) {
+    console.warn("[SESSION] google sign-in signed-out nhưng không có kênh tracked");
+    return;
+  }
+
+  console.warn("[SESSION] google account signed-out — gửi logout ngay, không chờ tab Studio");
+  await notifyLogoutForChannelIds(
+    channelIds,
+    AuthLogoutUtils.AUTH_LOGOUT_REASON.TAB_REDIRECT,
+    signInUrl,
+  );
+}
+
+async function scanOpenGoogleSignInTabs() {
+  try {
+    const tabs = await chrome.tabs.query({ url: "*://accounts.google.com/*" });
+    for (const tab of tabs) {
+      if (!tab.id || !AuthLogoutUtils.isGoogleSignInUrl(tab.url || "")) continue;
+      await inspectGoogleSignInTab(tab.id, tab.url);
+    }
+  } catch (err) {
+    console.warn("[SESSION] scanOpenGoogleSignInTabs failed:", err.message);
+  }
 }
 
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   const url = changeInfo.url || tab?.url || "";
+
+  if (
+    (changeInfo.status === "complete" || changeInfo.url) &&
+    AuthLogoutUtils.isGoogleSignInUrl(url || tab?.url || "")
+  ) {
+    const signInUrl = url || tab?.url || "";
+    withKeepAlive(() => inspectGoogleSignInTab(tabId, signInUrl)).catch((err) => {
+      console.error("[SESSION] inspectGoogleSignInTab failed:", err);
+    });
+    // Account chooser render chữ "Đã đăng xuất" sau complete — kiểm tra lại 1.5s.
+    chrome.alarms.create(`inspectGoogleSignIn:${tabId}`, { delayInMinutes: 0.03 });
+  }
 
   if (url && AuthLogoutUtils.isStudioRealtimeAnalyticsUrl(url)) {
     StudioTabRegistry.registerStudioTab(tabId, url);
@@ -939,7 +994,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === "YOUTUBE_AUTH_LOGOUT") {
     withKeepAlive(() => handleAuthLogoutEvent({ ...message, fromBridge: true }))
-      .then(() => sendResponse({ ok: true }))
+      .then((result) => sendResponse({ ok: result?.ok !== false, ...result }))
       .catch((err) => sendResponse({ ok: false, error: err.message }));
     return true;
   }
@@ -1149,6 +1204,11 @@ chrome.runtime.onInstalled.addListener((details) => {
   probeYoutubeSession("onInstalled").catch((err) =>
     console.error("[YT Background] probeYoutubeSession onInstalled:", err),
   );
+  chrome.storage.local.remove(["lastAuthLogoutNotifyAt"]).catch(() => {});
+  recentAuthLogoutAt.clear();
+  withKeepAlive(() => scanOpenGoogleSignInTabs()).catch((err) =>
+    console.error("[SESSION] scanOpenGoogleSignInTabs onInstalled:", err),
+  );
 
   if (
     chrome.sidePanel &&
@@ -1183,6 +1243,9 @@ chrome.runtime.onStartup.addListener(() => {
   );
   probeYoutubeSession("onStartup").catch((err) =>
     console.error("[YT Background] probeYoutubeSession onStartup:", err),
+  );
+  withKeepAlive(() => scanOpenGoogleSignInTabs()).catch((err) =>
+    console.error("[SESSION] scanOpenGoogleSignInTabs onStartup:", err),
   );
 
   if (
@@ -1232,6 +1295,13 @@ chrome.alarms.onAlarm.addListener((alarm) => {
       await pruneStaleChannels();
     } else if (alarm.name === "sessionWatch" || alarm.name === "confirmSessionLoss") {
       await probeYoutubeSession(alarm.name);
+    } else if (alarm.name.startsWith("inspectGoogleSignIn:")) {
+      const tabId = Number(alarm.name.split(":")[1]);
+      if (!tabId) return;
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      const signInUrl = tab?.url || "";
+      if (!AuthLogoutUtils.isGoogleSignInUrl(signInUrl)) return;
+      await inspectGoogleSignInTab(tabId, signInUrl);
     }
   };
   run().catch((err) =>
