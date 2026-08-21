@@ -2,7 +2,7 @@
   "name": "yt-studio-realtime-tracker-extension",
   "version": "1.5.4",
   "private": true,
-  "description": "Chrome MV3 extension — sync YouTube Studio realtime views to seeding API",
+  "description": "Chrome MV3 extension — sync YouTube Studio realtime views to a backend API",
   "scripts": {
     "build:extension": "powershell -ExecutionPolicy Bypass -File ./build-store-zip.ps1"
   }

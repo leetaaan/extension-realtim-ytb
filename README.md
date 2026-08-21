@@ -1,13 +1,13 @@
 # YT Studio Realtime Tracker
 
-Chrome extension (MV3) đồng bộ **view realtime** từ YouTube Studio Analytics lên server seeding, theo dõi nhiều kênh qua side panel, và gửi **cảnh báo vận hành** (Telegram qua backend API).
+Chrome extension (MV3) đồng bộ **view realtime** từ YouTube Studio Analytics lên backend API, theo dõi nhiều kênh qua side panel, và gửi **cảnh báo vận hành** (Telegram qua backend API).
 
 ---
 
 ## Tính năng
 
 - Đọc analytics realtime từ trang YouTube Studio bạn đang mở
-- Đồng bộ lên API seeding (lấy đơn + gửi view batch)
+- Đồng bộ lên API backend (lấy đơn + gửi view batch)
 - Dashboard side panel: danh sách kênh, trạng thái online/offline
 - Tự động đảo tab Studio mỗi 5 phút (có thể bật/tắt)
 - Cảnh báo khi:
@@ -314,7 +314,7 @@ Upload this zip at https://chrome.google.com/webstore/devconsole
 | `sidePanel` | Giao diện dashboard |
 | `tabs` | Đảo tab Studio, phát hiện đóng tab |
 | `studio.youtube.com` | Đọc analytics, inject script |
-| `staging.mksoft.io:8887` | Gọi API seeding + alert |
+| `staging.mksoft.io:8887` | Gọi API backend + alert |
 | `accounts.google.com` | Phát hiện redirect đăng nhập |
 
 ---

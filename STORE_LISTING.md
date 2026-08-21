@@ -8,7 +8,7 @@ Giới hạn short description: **132 ký tự**.
 ## Short description (English) — 132 chars max
 
 ```
-Sync YouTube Studio realtime views to your seeding API. Multi-channel dashboard, backend alerts on errors.
+Sync YouTube Studio realtime views to your backend API. Multi-channel dashboard, alerts on errors.
 ```
 
 *(103 ký tự)*
@@ -18,7 +18,7 @@ Sync YouTube Studio realtime views to your seeding API. Multi-channel dashboard,
 ## Short description (Tiếng Việt) — 132 ký tự max
 
 ```
-Đồng bộ view realtime YouTube Studio lên API seeding. Dashboard nhiều kênh, cảnh báo backend khi lỗi/mất tab.
+Đồng bộ view realtime YouTube Studio lên API backend. Dashboard nhiều kênh, cảnh báo khi lỗi/mất tab.
 ```
 
 *(102 ký tự)*
@@ -28,7 +28,7 @@ Sync YouTube Studio realtime views to your seeding API. Multi-channel dashboard,
 ## Long description (English)
 
 ```
-YT Studio Realtime Tracker helps operators sync live view counts from YouTube Studio Analytics to a seeding / SMM backend you configure.
+YT Studio Realtime Tracker helps operators sync live view counts from YouTube Studio Analytics to a backend API you configure.
 
 SINGLE PURPOSE
 This extension reads realtime channel analytics from YouTube Studio pages you open and pushes matched view metrics to your API for active realtime orders.
@@ -51,12 +51,12 @@ The extension only runs on studio.youtube.com pages you visit. It reads channel/
 
 PERMISSIONS
 • YouTube Studio: read analytics from pages you open
-• Your seeding API host (declared in manifest): sync view data and send alert messages
+• Your backend API host (declared in manifest): sync view data and send alert messages
 • Google Accounts: detect sign-in redirects when a Studio session expires
 • Tabs: detect when Studio tabs are opened or closed
 
 SETUP REQUIRED
-You need an API Endpoint and API Key from your seeding service provider. The API host must match the host permission bundled with this extension build.
+You need an API Endpoint and API Key from your API provider. The API host must match the host permission bundled with this extension build.
 
 Privacy policy: [ADD YOUR PUBLIC PRIVACY POLICY URL]
 
@@ -68,7 +68,7 @@ Support: [ADD YOUR SUPPORT EMAIL OR URL]
 ## Long description (Tiếng Việt)
 
 ```
-YT Studio Realtime Tracker giúp đồng bộ số view realtime từ YouTube Studio Analytics lên server seeding / SMM do bạn cấu hình.
+YT Studio Realtime Tracker giúp đồng bộ số view realtime từ YouTube Studio Analytics lên server backend do bạn cấu hình.
 
 MỤC ĐÍCH SỬ DỤNG
 Extension đọc số liệu analytics realtime trên các trang YouTube Studio bạn mở và gửi view khớp với đơn hàng realtime đang chạy lên API của bạn.
@@ -91,7 +91,7 @@ Chỉ chạy trên studio.youtube.com do bạn mở. Đọc analytics Studio hi�
 
 QUYỀN
 • YouTube Studio: đọc analytics trang bạn mở
-• Host API seeding (khai báo trong manifest): gửi view và cảnh báo vận hành
+• Host API backend (khai báo trong manifest): gửi view và cảnh báo vận hành
 • Google Accounts: phát hiện phiên đăng nhập hết hạn
 • Tabs: biết tab Studio mở/đóng
 
@@ -109,12 +109,12 @@ Hỗ trợ: [ĐIỀN EMAIL HOẶC URL HỖ TRỢ]
 
 **English:**
 ```
-Synchronize realtime YouTube Studio channel analytics view counts to a user-configured seeding API for active realtime view orders.
+Synchronize realtime YouTube Studio channel analytics view counts to a user-configured backend API for active realtime view orders.
 ```
 
 **Tiếng Việt:**
 ```
-Đồng bộ số view realtime từ YouTube Studio Analytics lên API seeding do người dùng cấu hình, cho các đơn view realtime đang chạy.
+Đồng bộ số view realtime từ YouTube Studio Analytics lên API backend do người dùng cấu hình, cho các đơn view realtime đang chạy.
 ```
 
 ---
@@ -126,7 +126,7 @@ Chrome Web Store form — paste **English** below (reviewers read English). Mỗ
 ### storage justification
 
 ```
-The extension stores operator data locally on the user's device: API Endpoint and API Key (user-entered settings), per-channel analytics state (channel ID, name, last view counts, online/offline status), active realtime order list from the seeding API, tab-cycle index, alert dedup timestamps, and optional debug logs. This data is required so the side panel dashboard works after reload, background sync can continue, and the user can clear data from the panel. No data is uploaded to the developer — only to the user's configured API.
+The extension stores operator data locally on the user's device: API Endpoint and API Key (user-entered settings), per-channel analytics state (channel ID, name, last view counts, online/offline status), active realtime order list from the backend API, tab-cycle index, alert dedup timestamps, and optional debug logs. This data is required so the side panel dashboard works after reload, background sync can continue, and the user can clear data from the panel. No data is uploaded to the developer — only to the user's configured API.
 ```
 
 ### alarms justification
@@ -154,7 +154,7 @@ The extension tracks which YouTube Studio channel tabs are open or closed (query
 
 • accounts.google.com — Detect when Google redirects the user to sign-in (session expired) while on Studio, so the operator knows the channel stopped syncing.
 
-• staging.mksoft.io:8887 — User-configured seeding API host (bundled in this build). The extension calls this host only to: fetch realtime view orders, submit matched view counts, and POST operational alert messages. All calls use the user's API Key header. No other domains are contacted.
+• staging.mksoft.io:8887 — User-configured backend API host (bundled in this build). The extension calls this host only to: fetch realtime view orders, submit matched view counts, and POST operational alert messages. All calls use the user's API Key header. No other domains are contacted.
 ```
 
 ### Remote code — chọn **No, I am not using remote code**
@@ -175,7 +175,7 @@ Nếu form bắt buộc giải thích khi chọn No, để trống hoặc không
 | `tabs` | Detect open/closed YouTube Studio tabs per channel. |
 | `studio.youtube.com` | Read realtime analytics from Studio pages the user opens. |
 | `accounts.google.com` | Detect Google sign-in redirects when Studio session expires. |
-| Seeding API host | Sync view data and send operational alert messages via backend relay. |
+| Backend API host | Sync view data and send operational alert messages via backend relay. |
 
 ---
 
@@ -201,7 +201,7 @@ Nếu form bắt buộc giải thích khi chọn No, để trống hoặc không
 2. ✅ I do not use or transfer user data for purposes unrelated to my item's single purpose  
 3. ✅ I do not use or transfer user data to determine creditworthiness or for lending purposes  
 
-**Ghi chú:** Dữ liệu chỉ gửi tới server seeding do **người dùng** cấu hình (API Endpoint + Key), không gửi về developer extension.
+**Ghi chú:** Dữ liệu chỉ gửi tới server backend do **người dùng** cấu hình (API Endpoint + Key), không gửi về developer extension.
 
 ---
 
@@ -209,7 +209,7 @@ Nếu form bắt buộc giải thích khi chọn No, để trống hoặc không
 
 - **Category:** Productivity (hoặc Developer Tools)
 - **Language:** Vietnamese, English
-- **Keywords (EN):** youtube studio, analytics, realtime, smm, seeding, multi channel
+- **Keywords (EN):** youtube studio, analytics, realtime, dashboard, multi channel
 - **Keywords (VI):** youtube studio, analytics, realtime, đồng bộ view, nhiều kênh
 
 ---
